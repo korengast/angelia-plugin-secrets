@@ -232,14 +232,40 @@ export function newFactorNotice({ passkey, label, id = '' }) {
     `כספת: ${passkey ? 'נוסף מפתח גישה (passkey) חדש' : 'נוספה אפליקציית קודים חדשה'} ל-2FA: ${name}. מעכשיו אפשר לאשר איתו בקשות. אם זה לא אתה, שלח ${iso('/secret lock')} ובדוק את השרת.`);
 }
 
-/** 2FA stopped after wrong answers. `day`: only the codes of the app, for a day; else everything, for `minutes`. */
-export function twoFactorLockNotice({ day, minutes }) {
+/** A time that is left, never less than there is: minutes up to an hour, then hours. */
+export function aboutTime(ms, lang) {
+  const he = lang === 'he';
+  const min = Math.max(1, Math.ceil(ms / 60_000));
+  if (min < 60) return he ? heCount(min, 'דקה אחת', 'שתי דקות', 'דקות') : enCount(min, 'minute');
+  const hours = Math.ceil(min / 60);
+  return he ? heCount(hours, 'שעה אחת', 'שעתיים', 'שעות') : enCount(hours, 'hour');
+}
+
+/**
+ * 2FA stopped after wrong answers. `lockedMs`: every answer, for so long; `codesOffMs`: only the codes of the app, after
+ * too many in a day. 0: that one is not on. `passkeys`: how many there are.
+ */
+export function twoFactorLockNotice({ lockedMs, codesOffMs, passkeys }) {
   const cmd = 'angelia-secrets-admin 2fa reset-lockout';
-  return day
-    ? both(`Secrets: too many wrong 2FA codes in one day, so codes from the app are refused for up to 24 hours. A passkey still works. If this was not you, somebody has your 2FA links. To end it now, in a terminal: ${cmd}`,
-      `כספת: יותר מדי קודי 2FA שגויים ביום אחד, ולכן קודים מהאפליקציה נדחים עד 24 שעות. מפתח גישה (passkey) עדיין עובד. אם זה לא אתה, למישהו יש את קישורי ה-2FA שלך. לסיום מיידי, במסוף: ${iso(cmd)}`)
-    : both(`Secrets: too many wrong 2FA answers, so 2FA is locked for ${minutes} minutes. After that it works again by itself. If this was not you, somebody has your 2FA links. To end the lock now, in a terminal: ${cmd}`,
-      `כספת: יותר מדי תשובות 2FA שגויות, ולכן ה-2FA נעול ל-${minutes} דקות. אחר כך הוא חוזר לעבוד לבד. אם זה לא אתה, למישהו יש את קישורי ה-2FA שלך. לסיום הנעילה עכשיו, במסוף: ${iso(cmd)}`);
+  const [all, codes] = [lockedMs, codesOffMs].map((ms) => ({ en: aboutTime(ms, 'en'), he: aboutTime(ms, 'he') }));
+  const en = [];
+  const he = [];
+  if (codesOffMs > 0) {
+    en.push(`too many wrong 2FA codes in one day, so codes from the app are refused for the next ${codes.en}.`);
+    he.push(`יותר מדי קודי 2FA שגויים ביום אחד, ולכן קודים מהאפליקציה נדחים. זמן שנשאר: ${codes.he}.`);
+    if (passkeys > 0) {
+      en.push(lockedMs > 0 ? `A passkey works again in ${all.en}.` : 'A passkey still works.');
+      he.push(lockedMs > 0 ? `מפתח גישה (passkey) יחזור לעבוד בעוד ${all.he}.` : 'מפתח גישה (passkey) עדיין עובד.');
+    } else {
+      en.push('You have no passkey, so until then nothing can be approved with 2FA.');
+      he.push('לא נרשם מפתח גישה (passkey), ולכן עד אז אי אפשר לאשר כלום ב-2FA.');
+    }
+  } else {
+    en.push(`too many wrong 2FA answers, so 2FA is locked for ${all.en}. After that it works again by itself.`);
+    he.push(`יותר מדי תשובות 2FA שגויות, ולכן ה-2FA נעול. זמן שנשאר: ${all.he}. אחר כך הוא חוזר לעבוד לבד.`);
+  }
+  return both(`Secrets: ${en.join(' ')} If this was not you, somebody has your 2FA links. To end it now, in a terminal: ${cmd}`,
+    `כספת: ${he.join(' ')} אם זה לא אתה, למישהו יש את קישורי ה-2FA שלך. לסיום מיידי, במסוף: ${iso(cmd)}`);
 }
 
 /** One text per language for a request. */

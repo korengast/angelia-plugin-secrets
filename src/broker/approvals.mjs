@@ -11,7 +11,7 @@ import {
   writeFileAtomicSafe,
 } from './security/fs-safe.mjs';
 import { zeroBuffer } from './storage/vault.mjs';
-import { renderApproval } from './approval-text.mjs';
+import { aboutTime, renderApproval } from './approval-text.mjs';
 import { SYSTEMD_UNIT_RE } from './policy.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -449,7 +449,34 @@ export class TwoFactorStore {
   }
 
   isLockedOut() {
-    return this.#now() < (this.#data.lockout.lockedUntil ?? 0);
+    return this.#now() < (this.#lockout().lockedUntil ?? 0);
+  }
+
+  /**
+   * The lock, right for the clock of this moment. A clock that went back makes no lock longer: every time in it that
+   * would be too late is moved, and kept so, or the end would move on with the clock.
+   */
+  #lockout() {
+    const l = this.#data.lockout;
+    const t = this.#now();
+    if (l.lockedUntil !== null) l.lockedUntil = Math.min(l.lockedUntil, t + LOCK_2FA_MS);
+    if (l.windowStartMs !== null) l.windowStartMs = Math.min(l.windowStartMs, t);
+    l.totpFailures = l.totpFailures.map((x) => Math.min(x, t)).filter((x) => t - x < TOTP_FAIL_WINDOW_MS);
+    return l;
+  }
+
+  /** When codes of the app count again after too many wrong ones in a day; null: they do now. */
+  #codesOffUntil() {
+    const { totpFailures } = this.#lockout();
+    if (!this.#data.totp || totpFailures.length < MAX_TOTP_FAILS_PER_WINDOW) return null;
+    return totpFailures.toSorted((a, b) => a - b)[totpFailures.length - MAX_TOTP_FAILS_PER_WINDOW] + TOTP_FAIL_WINDOW_MS;
+  }
+
+  /** For the message to the owner: what is locked, for how long from now, and is there another way. */
+  #lockFacts() {
+    const t = this.#now();
+    const codesOff = this.#codesOffUntil();
+    return { lockedMs: this.isLockedOut() ? this.#lockout().lockedUntil - t : 0, codesOffMs: codesOff === null ? 0 : codesOff - t, passkeys: this.#data.passkeys.length };
   }
 
   resetLockout() {
@@ -459,12 +486,18 @@ export class TwoFactorStore {
   }
 
   summary() {
+    const codesOff = this.#codesOffUntil();
     return {
       totpEnrolled: Boolean(this.#data.totp),
       totpLabel: this.#data.totp?.label ?? null,
       passkeyCount: this.#data.passkeys.length,
       lockedGlobal: this.isLockedOut(),
       ...(this.isLockedOut() ? { lockedUntil: new Date(this.#data.lockout.lockedUntil).toISOString() } : {}),
+      ...(this.#data.totp ? {
+        wrongCodes24h: this.#lockout().totpFailures.length,
+        wrongCodes24hLimit: MAX_TOTP_FAILS_PER_WINDOW,
+        ...(codesOff === null ? {} : { codesRefusedUntil: new Date(codesOff).toISOString() }),
+      } : {}),
       passkeys: this.#data.passkeys.map((p) => ({
         credentialId: p.credentialId,
         label: p.label,
@@ -718,21 +751,15 @@ export class TwoFactorStore {
     return { cancelled: Boolean(rec) };
   }
 
-  #totpFailures() {
-    const t = this.#now();
-    return this.#data.lockout.totpFailures.filter((x) => t - x < TOTP_FAIL_WINDOW_MS);
-  }
-
   /** The right answer. The wrong codes of the day stay counted, so it gives nobody new guesses. */
   #recordSuccess() {
-    this.#data.lockout = { ...defaultLockout(), totpFailures: this.#totpFailures() };
+    this.#data.lockout = { ...defaultLockout(), totpFailures: this.#lockout().totpFailures };
     this.#save();
   }
 
   #recordFailure(reason, { totp = false } = {}) {
     const t = this.#now();
-    const l = this.#data.lockout;
-    l.totpFailures = this.#totpFailures();
+    const l = this.#lockout();
     if (totp) l.totpFailures.push(t);
     const day = totp && l.totpFailures.length >= MAX_TOTP_FAILS_PER_WINDOW;
     if (!l.windowStartMs || t - l.windowStartMs > GLOBAL_2FA_WINDOW_MS) {
@@ -749,12 +776,12 @@ export class TwoFactorStore {
         ok: false,
         status: 429,
         lockedGlobal: true,
-        alertOwner: { day, minutes: LOCK_2FA_MS / 60_000 },
+        alertOwner: this.#lockFacts(),
         reason: `${reason}; 2FA is now locked for ${LOCK_2FA_MS / 60_000} minutes after repeated failures`,
       };
     }
     this.#save();
-    return { ok: false, status: 401, reason, ...(day ? { alertOwner: { day, minutes: LOCK_2FA_MS / 60_000 } } : {}) };
+    return { ok: false, status: 401, reason, ...(day ? { alertOwner: this.#lockFacts() } : {}) };
   }
 
   verifyFactor({
@@ -781,8 +808,9 @@ export class TwoFactorStore {
       if (!this.#data.totp) {
         return { ok: false, status: 403, reason: 'no TOTP factor enrolled' };
       }
-      if (this.#totpFailures().length >= MAX_TOTP_FAILS_PER_WINDOW) {
-        return { ok: false, status: 429, reason: 'too many wrong codes in the last 24 hours; use a passkey, or angelia-secrets-admin 2fa reset-lockout' };
+      const codesOff = this.#codesOffUntil();
+      if (codesOff !== null) {
+        return { ok: false, status: 429, reason: `too many wrong codes in the last 24 hours; codes work again in ${aboutTime(codesOff - this.#now(), 'en')}. Until then: ${this.#data.passkeys.length > 0 ? 'use a passkey, or ' : ''}angelia-secrets-admin 2fa reset-lockout` };
       }
       const secretBuf = base32Decode(this.#data.totp.secretBase32);
       try {

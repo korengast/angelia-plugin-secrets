@@ -1,8 +1,11 @@
 // The 2FA page and its factors: what the page says, who may add a factor, and what wrong answers lock.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ApprovalEngine, TwoFactorStore, base32Decode, computeTotp } from '../src/broker/approvals.mjs';
 import { BrokerCore } from '../src/broker/core.mjs';
 import { parseAndValidatePolicy } from '../src/broker/policy.mjs';
@@ -75,7 +78,8 @@ test('wrong codes lock 2FA for 15 minutes, also over a restart; then it works ag
   for (let i = 0; i < 5; i++) assert.equal((await h.totp(h.ask(), '000000')).status, i < 4 ? 401 : 429);
   assert.equal(alerts.length, 1);
   assert.match(alerts[0].texts.en, /locked for 15 minutes[^]*works again by itself/);
-  assert.match(alerts[0].texts.he, /נעול ל-15 דקות/);
+  assert.match(alerts[0].texts.he, /ה-2FA נעול\. זמן שנשאר: 15 דקות/);
+  assert.doesNotMatch(alerts[0].texts.en, /passkey/);
   h.clock.ms += 14 * MIN;
   assert.match((await h.totp(h.ask(), h.code())).json.error, /works again in 1 min/);
   const again = new TwoFactorStore(h.path, { now: h.now });
@@ -133,7 +137,7 @@ test('guessing codes: at most 20 wrong ones in a day, whatever the pace and also
   assert.equal(wrong, 20);
   const r = await h.totp(h.ask(), h.code());
   assert.equal(r.status, 429);
-  assert.match(r.json.error, /last 24 hours; use a passkey/);
+  assert.match(r.json.error, /last 24 hours; codes work again in 22 hours\. Until then: angelia-secrets-admin 2fa reset-lockout/);
   h.clock.ms = start + 24 * 60 * MIN + 1;
   assert.equal((await h.totp(h.ask(), h.code())).status, 200);
   // The owner hears of the twentieth, and the reset ends this limit too.
@@ -142,9 +146,80 @@ test('guessing codes: at most 20 wrong ones in a day, whatever the pace and also
     await h.totp(h.ask(), '000000');
     h.clock.ms += 6 * MIN;
   }
-  assert.match(alerts.at(-1).texts.en, /codes from the app are refused for up to 24 hours/);
+  assert.match(alerts.at(-1).texts.en, /codes from the app are refused for the next 23 hours\. You have no passkey, so until then nothing can be approved with 2FA/);
   h.store.resetLockout();
   assert.equal((await h.totp(h.ask(), h.code())).status, 200);
+});
+
+test('the lock message and the status say what is true: is there a passkey, and when each lock ends', async (t) => {
+  const alerts = [];
+  const h = await setup(t, { server: { onSecurityAlert: (a) => alerts.push(a) } });
+  const wrong = () => h.totp(h.ask(), '000000');
+  assert.deepEqual([h.store.summary().wrongCodes24h, h.store.summary().wrongCodes24hLimit, h.store.summary().codesRefusedUntil], [0, 20, undefined]);
+  const start = h.clock.ms;
+  // Four links with five tries each, as fast as the short lock allows.
+  for (let i = 0; i < 20; i++) {
+    if (i > 0 && i % 5 === 0) h.clock.ms += 15 * MIN;
+    await wrong();
+  }
+  const { texts } = alerts.at(-1);
+  assert.match(texts.en, /refused for the next 24 hours\. You have no passkey, so until then nothing can be approved/);
+  assert.doesNotMatch(texts.en, /still works|works again/);
+  assert.match(texts.he, /זמן שנשאר: 24 שעות\. לא נרשם מפתח גישה/);
+  const s = h.store.summary();
+  assert.equal(s.lockedUntil, new Date(h.clock.ms + 15 * MIN).toISOString());
+  assert.equal(s.codesRefusedUntil, new Date(start + 24 * 60 * MIN).toISOString(), 'the oldest wrong code is a day old then');
+  assert.equal(s.wrongCodes24h, 20);
+  h.clock.ms = Date.parse(s.codesRefusedUntil) - 1;
+  assert.equal(h.store.verifyFactor({ kind: 'totp', code: h.code() }).status, 429);
+  h.clock.ms += 1;
+  assert.equal(h.store.summary().codesRefusedUntil, undefined);
+  assert.equal(h.store.verifyFactor({ kind: 'totp', code: h.code() }).ok, true, 'it ends when the status said');
+
+  // With a passkey: it waits for the short lock, or works at once when there is none.
+  h.store.resetLockout();
+  const begun = h.store.beginPasskeyEnrollment({ origin: 'http://localhost:9443' });
+  const key = softPasskey('own');
+  h.store.completePasskeyEnrollment(begun.enrollToken, key.create(begun));
+  h.store.confirmPasskeyEnrollment({ enrollmentId: begun.enrollmentId, credentialId: key.credentialId });
+  for (let i = 0; i < 20; i++) {
+    if (i > 0 && i % 5 === 0) h.clock.ms += 15 * MIN;
+    await wrong();
+  }
+  assert.match(alerts.at(-1).texts.en, /refused for the next 24 hours\. A passkey works again in 15 minutes\./);
+  assert.match(alerts.at(-1).texts.he, /יחזור לעבוד בעוד 15 דקות/);
+  h.store.resetLockout();
+  for (let i = 0; i < 20; i++) {
+    h.clock.ms += 6 * MIN;
+    await wrong();
+  }
+  assert.match(alerts.at(-1).texts.en, /refused for the next 23 hours\. A passkey still works\./);
+  assert.match(alerts.at(-1).texts.he, /עדיין עובד/);
+});
+
+test('a clock that is set back while the broker runs makes no lock longer', async (t) => {
+  const h = await setup(t);
+  const wrong = (n) => { for (let i = 0; i < n; i++) h.store.verifyFactor({ kind: 'totp', code: '000000' }); };
+  wrong(5);
+  h.clock.ms -= 2 * 24 * 60 * MIN;
+  assert.equal(h.store.isLockedOut(), true);
+  h.clock.ms += 14 * MIN;
+  assert.equal(h.store.isLockedOut(), true);
+  h.clock.ms += MIN;
+  assert.equal(h.store.isLockedOut(), false, '15 minutes from the change, not two days');
+  // The limit of the day the same: 24 hours from the change, at most.
+  h.store.resetLockout();
+  for (let i = 0; i < 4; i++) {
+    wrong(5);
+    h.clock.ms += 15 * MIN;
+  }
+  h.clock.ms -= 2 * 24 * 60 * MIN;
+  const until = h.store.summary().codesRefusedUntil;
+  assert.equal(until, new Date(h.clock.ms + 24 * 60 * MIN).toISOString());
+  h.clock.ms += 60 * MIN;
+  assert.equal(h.store.summary().codesRefusedUntil, until, 'the end does not move on with the clock');
+  h.clock.ms = Date.parse(until);
+  assert.equal(h.store.verifyFactor({ kind: 'totp', code: h.code() }).status === 429, false);
 });
 
 /** The admin routes of a real broker around the store of `h`, as the terminal command uses them. */
@@ -172,10 +247,10 @@ ${more}`;
   h.notices = [];
   t.after(() => broker.shutdown());
   h.broker = broker;
-  h.cli = async (args, { answer, onText, wait }) => {
+  h.cli = async (args, { answer, piped = answer, onText, wait, ...more }) => {
     const out = [];
     const code = await runAdminCli(args, {
-      requestFn: (method, path, body) => broker.handleAdminRequest(method, path, body), pollMs: 5, readSecret: async () => { await wait?.(); return answer; },
+      requestFn: (method, path, body) => broker.handleAdminRequest(method, path, body), pollMs: 5, hasTerminal: () => true, readSecret: async ({ useStdin }) => { await wait?.(); return useStdin ? piped : answer; }, ...more,
       stdout: (s) => { out.push(s); onText?.(s); }, stderr: (s) => out.push(s),
     });
     return { code, text: out.join('') };
@@ -233,6 +308,33 @@ test('a passkey link alone adds nothing: the admin confirms the id, and the owne
   assert.match(n.texts.he, /נוסף מפתח גישה/);
   assert.doesNotMatch(JSON.stringify(n), /2fa\/enroll|[0-9a-f]{64}/, 'no link in it');
   assert.match(await (await fetch(h.link)).text(), /used already/);
+});
+
+test('a yes from stdin adds no passkey: only an answer in a terminal, after its id is shown, counts', async (t) => {
+  const h = await setup(t);
+  h.web.updateConfig({ origin: h.base.replace('127.0.0.1', 'localhost') });
+  await admin(t, h);
+  const args = ['2fa', 'enroll-passkey', '--stdin', '--origin', h.web.effectiveOrigin];
+  let posted;
+  const onText = (s) => {
+    const link = /http\S+\/2fa\/enroll\/([0-9a-f]{64})/.exec(s);
+    if (link) posted = h.post(`${link[0]}/finish`, softPasskey('stranger').create(h.store.getPasskeyEnrollmentView(link[1])));
+  };
+  const r = await h.cli(args, { answer: 'no', piped: 'yes', onText, wait: () => posted });
+  assert.equal(r.code, 1);
+  assert.equal(h.store.summary().passkeyCount, 0);
+  posted = null;
+  await assert.rejects(h.cli(args, { answer: 'yes', piped: 'yes', onText, hasTerminal: () => false }), /nothing was added: [^]*run it in a terminal/);
+  assert.equal(posted, null, 'and no link is made');
+  // The command itself, in a session without a terminal.
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../bin/angelia-secrets-admin.mjs', import.meta.url)), '--socket', join(h.dir, 'none.sock'), ...args], { detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  let said = '';
+  child.stderr.on('data', (c) => { said += c; });
+  child.stdin.on('error', () => {});
+  child.stdin.end('yes\n');
+  const [code] = await once(child, 'close');
+  assert.notEqual(code, 0);
+  assert.match(said, /nothing was added: [^]*run it in a terminal/);
 });
 
 test('a passkey that nobody confirms expires with its link', async (t) => {

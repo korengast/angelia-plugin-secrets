@@ -37,6 +37,15 @@ export function adminSocketRequest({ socketPath, method, path, body, timeoutMs =
   });
 }
 
+function hasTerminal() {
+  try {
+    closeSync(openSync('/dev/tty', 'r+'));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function readHiddenFromTty(promptText) {
   let fd;
   try {
@@ -267,7 +276,7 @@ export async function runAdminCli(argv, opts = {}) {
       '  drop list | drop cancel <id|all>',
       '  export-env <target>',
       '  export-angelia-env --dest <path> --keys <k1,k2> [--owner <user>]',
-      '  2fa status | 2fa enroll-totp [--label <label>] [--stdin] | 2fa enroll-passkey [--label <label>] [--origin <url>] [--rp-id <host>] [--stdin] | 2fa reset-lockout',
+      '  2fa status | 2fa enroll-totp [--label <label>] [--stdin] | 2fa enroll-passkey [--label <label>] [--origin <url>] [--rp-id <host>] (asks in the terminal) | 2fa reset-lockout',
       '  audit [--limit <n>] | audit-prune [--keep <n>] [--offline --local-dir <dir>]',
     ].join('\n') + '\n');
     return 0;
@@ -557,6 +566,8 @@ export async function runAdminCli(argv, opts = {}) {
       return 0;
     }
     if (sub === 'enroll-passkey') {
+      // A yes from a script would be given before anybody saw the id, so it never comes from stdin.
+      if (!(opts.hasTerminal ?? hasTerminal)()) throw new Error('nothing was added: this command shows the id of the new passkey and asks you about it, so run it in a terminal');
       const begun = ensureOk(await call('POST', '/admin/2fa/begin-passkey', {
         label: flags.label ?? 'owner',
         ...(flags.origin ? { origin: flags.origin } : {}),
@@ -571,7 +582,7 @@ export async function runAdminCli(argv, opts = {}) {
       }
       if (state.status !== 'waiting') throw new Error('the link expired before a passkey was made; nothing was added');
       stdout(`A passkey was made with the link. Its id:\n${state.credentialId}\nThe page on your device must show the same id.\n`);
-      const answer = (await readSecretPrompt({ useStdin: flags.stdin, prompt: 'Is it the same? Type yes to add it: ' })).trim().toLowerCase();
+      const answer = (await readSecretPrompt({ useStdin: false, prompt: 'Is it the same? Type yes to add it: ' })).trim().toLowerCase();
       const accept = answer === 'yes';
       const res = ensureOk(await call('POST', '/admin/2fa/confirm-passkey', { enrollmentId, credentialId: state.credentialId, accept }));
       if (!accept) {
