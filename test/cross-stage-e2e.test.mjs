@@ -27,6 +27,7 @@ import { AuditLogger } from '../src/broker/security/audit.mjs';
 import { ensurePrivateDir } from '../src/broker/security/fs-safe.mjs';
 import { createSyncAdapterFromPolicy, createVaultFromPolicy } from '../src/broker/storage/factory.mjs';
 import { KdbxVault } from '../src/broker/storage/kdbx.mjs';
+import { LocalAesVault } from '../src/broker/storage/local-aes.mjs';
 import { UnlockManager } from '../src/broker/storage/unlock.mjs';
 import { Auth2faServer } from '../src/broker/web/auth-2fa-server.mjs';
 import { TunnelManager } from '../src/broker/web/tunnels.mjs';
@@ -955,10 +956,11 @@ vault:
     await secretCmd.run(ownerCtx('unlock via:cloudflared'));
     assert.match(replies[0], /cloudflared/i);
 
-    // /secret unlock via localhost unlocks sealed vault (creates sealed vault on first unlock)
+    // /secret unlock via localhost unlocks the sealed vault (it never creates one)
     await secretCmd.run(ownerCtx('unlock via:localhost'));
     const unlockDrop = parseDropUrl(replies[1].split('\n')[1]);
     const localPass = 'ModeASealedPass#123';
+    await new LocalAesVault(join(localDir, 'vault.enc'), { kdf: { memory: 8192, passes: 1, parallelism: 1, tagLength: 32 } }).create(localPass);
     const uRes = await fetch(`${unlockDrop.baseUrl}/d/${unlockDrop.dropId}/submit`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
