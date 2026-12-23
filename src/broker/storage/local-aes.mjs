@@ -8,7 +8,7 @@ import {
   readFileSafe,
   writeFileAtomicSafeAsync,
 } from '../security/fs-safe.mjs';
-import { assertValidSecretName, toSecretBuffer, zeroBuffer } from './vault.mjs';
+import { assertValidSecretName, toSecretBuffer, vaultIsThere, zeroBuffer } from './vault.mjs';
 
 const deriveArgon2 = promisify(argon2Async);
 
@@ -116,7 +116,12 @@ export class LocalAesVault {
       this.#derivedKey = key;
       key = null;
       this.#unlocked = true;
-      await this.save();
+      try {
+        await this.#write({ exclusive: true });
+      } catch (err) {
+        this.lock();
+        throw vaultIsThere(err, this.#path);
+      }
     } finally {
       zeroBuffer(passBuf);
       zeroBuffer(key);
@@ -334,6 +339,10 @@ export class LocalAesVault {
   }
 
   async save() {
+    await this.#write();
+  }
+
+  async #write({ exclusive = false } = {}) {
     this.#assertUnlocked();
     const lock = await acquireFileLock(`${this.#path}.lock`);
     let plaintext = null;
@@ -381,6 +390,7 @@ export class LocalAesVault {
         mode: 0o600,
         forbidGit: this.#forbidGit,
         workspaceDirs: this.#workspaceDirs,
+        exclusive,
       });
     } finally {
       zeroBuffer(plaintext);

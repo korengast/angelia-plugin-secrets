@@ -18,7 +18,7 @@ import {
   unlinkSync,
   writeSync,
 } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import * as fsp from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
@@ -463,6 +463,85 @@ function isPidAlive(pid) {
   }
 }
 
+/** What is at `lockPath` now: `id` is another one for each lock that was ever there. Throws ENOENT when there is none. */
+function readLock(lockPath) {
+  const st = lstatSync(lockPath);
+  if (st.isSymbolicLink()) throw new Error(`lock path must not be a symbolic link: ${lockPath}`);
+  const { bytes } = readFileSafe(lockPath, { maxBytes: 4096 });
+  let parsed = null;
+  try {
+    parsed = JSON.parse(bytes.toString('utf8'));
+  } catch {
+    // Not written yet, or damaged: only its age counts.
+  }
+  return { st, parsed, id: lockId(st, bytes) };
+}
+
+const lockId = (st, bytes) => createHash('sha256').update(`${st.dev}:${st.ino}:${st.mtimeMs}:`).update(bytes).digest('hex').slice(0, 16);
+
+function isLockStale({ st, parsed }, staleMs) {
+  const nowMs = Date.now();
+  const rawCreatedAt = typeof parsed?.createdAt === 'number' && Number.isFinite(parsed.createdAt) ? parsed.createdAt : st.mtimeMs;
+  if (rawCreatedAt > nowMs + 5_000 || st.mtimeMs > nowMs + 5_000) return true;
+  if (nowMs - Math.min(rawCreatedAt, st.mtimeMs, nowMs) > staleMs) return true;
+  return Boolean(parsed) && Number.isInteger(parsed.pid) && !isPidAlive(parsed.pid);
+}
+
+/** Creates the lock file `path`; throws EEXIST when there is one. Returns its id. */
+function writeLock(path) {
+  const fd = openSync(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600);
+  try {
+    const meta = Buffer.from(JSON.stringify({ pid: process.pid, createdAt: Date.now(), nonce: randomBytes(8).toString('hex') }) + '\n', 'utf8');
+    writeSync(fd, meta, 0, meta.length);
+    fsyncSync(fd);
+    return lockId(fstatSync(fd), meta);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+const claimPath = (lockPath, id, n) => `${lockPath}.${id}.${n}`;
+/** For the tests: the claim on the lock that is there now. */
+export const claimPathOf = (lockPath, n) => claimPath(lockPath, readLock(lockPath).id, n);
+
+/**
+ * Removes the lock `id`, and no other. A check of the path and an unlink of the path are two steps, so only one process
+ * may do them for one lock: the one that made the claim file, whose name holds the id. A claim of a dead process is
+ * followed by the next number, never removed first.
+ * @returns {boolean} false: another process is at it
+ */
+function removeLock(lockPath, id, staleMs) {
+  for (let n = 0; n < 100; n++) {
+    try {
+      writeLock(claimPath(lockPath, id, n));
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      try {
+        // Longer than for the lock: the claim is held for a moment only, and its owner can wake up late.
+        if (isLockStale(readLock(claimPath(lockPath, id, n)), staleMs * 10)) continue;
+      } catch (readErr) {
+        if (readErr?.code !== 'ENOENT') throw readErr;
+      }
+      return false;
+    }
+    try {
+      if (readLock(lockPath).id === id) unlinkSync(lockPath);
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    } finally {
+      for (let k = 0; k <= n; k++) {
+        try {
+          unlinkSync(claimPath(lockPath, id, k));
+        } catch (err) {
+          if (err?.code !== 'ENOENT') throw err;
+        }
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
 export async function acquireFileLock(lockPath, opts = {}) {
   assertAbsoluteSafePath(lockPath, 'lockPath');
   const timeoutMs = opts.timeoutMs ?? 5000;
@@ -473,29 +552,22 @@ export async function acquireFileLock(lockPath, opts = {}) {
   const deadline = Date.now() + timeoutMs;
   while (true) {
     try {
-      const fd = openSync(lockPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600);
-      let lockStat;
-      try {
-        const meta = Buffer.from(JSON.stringify({ pid: process.pid, createdAt: Date.now() }) + '\n', 'utf8');
-        writeSync(fd, meta, 0, meta.length);
-        fsyncSync(fd);
-        lockStat = fstatSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-
+      const id = writeLock(lockPath);
       let released = false;
       return {
         release() {
           if (released) return;
           released = true;
           try {
-            const st = lstatSync(lockPath);
-            if (!st.isSymbolicLink() && st.dev === lockStat.dev && st.ino === lockStat.ino) {
-              unlinkSync(lockPath);
-            }
+            // false: it was too old, and another process is taking it away.
+            removeLock(lockPath, id, staleMs);
           } catch (err) {
-            if (err?.code !== 'ENOENT') throw err;
+            // No claim can be made (a full disk): the lock must still go, or the vault waits for its age.
+            try {
+              if (readLock(lockPath).id === id) unlinkSync(lockPath);
+            } catch (readErr) {
+              if (readErr?.code !== 'ENOENT') throw err;
+            }
           }
         },
       };
@@ -505,33 +577,8 @@ export async function acquireFileLock(lockPath, opts = {}) {
       // Check whether existing lock is stale or owned by a dead PID.
       let removedStale = false;
       try {
-        const st = lstatSync(lockPath);
-        if (st.isSymbolicLink()) {
-          throw new Error(`lock path must not be a symbolic link: ${lockPath}`);
-        }
-        const { bytes } = readFileSafe(lockPath, { maxBytes: 4096 });
-        let parsed = null;
-        try {
-          parsed = JSON.parse(bytes.toString('utf8'));
-        } catch {
-          parsed = null;
-        }
-        const nowMs = Date.now();
-        const rawCreatedAt =
-          typeof parsed?.createdAt === 'number' && Number.isFinite(parsed.createdAt)
-            ? parsed.createdAt
-            : st.mtimeMs;
-        const futureTimestamp = rawCreatedAt > nowMs + 5_000 || st.mtimeMs > nowMs + 5_000;
-        const effectiveCreatedAt = Math.min(rawCreatedAt, st.mtimeMs, nowMs);
-        const ageMs = nowMs - effectiveCreatedAt;
-        const deadOwner = parsed && Number.isInteger(parsed.pid) && !isPidAlive(parsed.pid);
-        if (deadOwner || futureTimestamp || ageMs > staleMs) {
-          const st2 = lstatSync(lockPath);
-          if (!st2.isSymbolicLink() && st2.dev === st.dev && st2.ino === st.ino) {
-            unlinkSync(lockPath);
-            removedStale = true;
-          }
-        }
+        const found = readLock(lockPath);
+        if (isLockStale(found, staleMs)) removedStale = removeLock(lockPath, found.id, staleMs);
       } catch (readErr) {
         if (readErr?.code === 'ENOENT') removedStale = true;
         else if (readErr instanceof Error && readErr.message.includes('symbolic link')) throw readErr;

@@ -19,7 +19,7 @@ Secrets broker and plugin for Angelia.
 - `angelia-secrets` (`bin/angelia-secrets.mjs`): Agent CLI for vault logins (`login`, `totp`, `match`; on Linux also `sessions` and `close`) over `angelia call`; see [One-command logins](#one-command-logins-approval-levels-policy-from-the-chat).
 - `angelia-secrets-admin` (`bin/angelia-secrets-admin.mjs`): Admin CLI over `admin.sock` (`--socket <path>` or `ANGELIA_SECRETS_ADMIN_SOCKET`). Commands:
   - `status`, `list`, `lock`, `sync`, `rebootstrap [--offline --policy <path> --state-dir <dir> [--workspace-dir <dir>] [--no-policy-root-check]]`, `reload-policy`, `notices [--drain]`
-  - `set <name> [--notes <text>] [--stdin]`, `field <entry> <field> <value>` (a login field of an entry, see [Login browser on Linux](#login-browser-on-linux)), `delete <name>`, `unlock [--stdin]`
+  - `set <name> [--notes <text>] [--stdin]`, `field <entry> <field> <value>` (a login field of an entry, see [Login browser on Linux](#login-browser-on-linux)), `delete <name>`, `unlock [--create] [--stdin]` (a vault file that is missing is an error; only `--create` makes a new, empty vault)
   - `drop set <name> [--via <localhost|tailscale|cloudflared>] [--ttl <sec>]`, `drop unlock [--via <localhost|tailscale>]`, `drop once <action> [--secret-name <name>] [--via <...>] [-- <args...>]`, `drop list`, `drop cancel <id|all>`
   - `export-env <target>`, `export-angelia-env --dest <path> --keys <k1,k2> [--owner <user>]`
   - `2fa status`, `2fa enroll-totp [--label <label>] [--stdin]`, `2fa enroll-passkey [--label <label>] [--origin <url>] [--rp-id <host>]`, `2fa reset-lockout`

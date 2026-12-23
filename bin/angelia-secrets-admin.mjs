@@ -213,6 +213,7 @@ export async function runAdminCli(argv, opts = {}) {
     }
     if (a === '--socket') socketPath = argv[++i];
     else if (a === '--stdin') flags.stdin = true;
+    else if (a === '--create') flags.create = true;
     else if (a === '--drain') flags.drain = true;
     else if (a === '--offline') flags.offline = true;
     else if (a === '--no-policy-root-check') flags.noPolicyRootCheck = true;
@@ -258,7 +259,7 @@ export async function runAdminCli(argv, opts = {}) {
       '  set <name> [--notes <text>] [--stdin]',
       '  field <entry> <field> <value>   (a login field, such as AngeliaSuccessSelector or AngeliaHosts; an empty value removes it)',
       '  delete <name>',
-      '  unlock [--stdin]',
+      '  unlock [--create] [--stdin]   (--create: make a new vault when the file of the policy does not exist)',
       '  drop set <name> [--via <localhost|tailscale|cloudflared>] [--ttl <sec>]',
       '  drop unlock [--via <localhost|tailscale>] [--ttl <sec>]',
       '  drop once <action> [--secret-name <name>] [--via <...>] [--ttl <sec>] [-- <args...>]',
@@ -336,11 +337,16 @@ export async function runAdminCli(argv, opts = {}) {
 
   if (cmd === 'unlock') {
     if (positional.length > 1) {
-      throw new Error('usage: unlock [--stdin] (passphrase must never be passed on argv)');
+      throw new Error('usage: unlock [--create] [--stdin] (passphrase must never be passed on argv)');
     }
     const passphrase = await readSecretPrompt({ useStdin: flags.stdin, prompt: 'Enter vault passphrase: ' });
-    const data = ensureOk(await call('POST', '/admin/unlock', { passphrase }));
-    stdout(`Vault unlocked (${data.mode})\n`);
+    if (flags.create && !flags.stdin && await readSecretPrompt({ useStdin: false, prompt: 'The same again (nobody can recover it): ' }) !== passphrase) {
+      throw new Error('the two passphrases are not the same; nothing was created');
+    }
+    const res = await call('POST', '/admin/unlock', { passphrase, ...(flags.create ? { create: true } : {}) });
+    if (res.json?.vaultMissing && !flags.create) throw new Error(`${res.json.error}. To make a new, empty vault there: angelia-secrets-admin unlock --create`);
+    const data = ensureOk(res);
+    stdout(data.created ? `A new, empty vault was made and is open (${data.mode})\n` : `Vault unlocked (${data.mode})\n`);
     return 0;
   }
 

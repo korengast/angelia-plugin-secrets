@@ -11,7 +11,7 @@ import {
   verifyParentDirSafe,
   writeFileAtomicSafeAsync,
 } from '../security/fs-safe.mjs';
-import { assertValidSecretName, toSecretBuffer, zeroBuffer } from './vault.mjs';
+import { assertValidSecretName, toSecretBuffer, vaultIsThere, zeroBuffer } from './vault.mjs';
 import { assertValidEntryTitle } from '../policy.mjs';
 
 const deriveArgon2 = promisify(argon2Async);
@@ -1074,7 +1074,7 @@ export class KdbxVault {
       };
 
       try {
-        await this.#saveUnlocked({ mergeDisk: false, markDirty: false, expectedGen: genAtStart });
+        await this.#saveUnlocked({ mergeDisk: false, markDirty: false, expectedGen: genAtStart, exclusive: true });
       } catch (err) {
         this.#scrubVaultObjects(db, creds);
         this.#db = prevDb;
@@ -1085,7 +1085,7 @@ export class KdbxVault {
         this.#lastDiskMd5 = prevMd5;
         this.#dirtySinceSync = prevDirty;
         this.#localKdfCost = prevLocalCost;
-        throw err;
+        throw vaultIsThere(err, this.#path);
       }
       this.#scrubVaultObjects(prevDb, prevCreds);
     });
@@ -1698,7 +1698,7 @@ export class KdbxVault {
     });
   }
 
-  async #saveUnlocked({ mergeDisk = true, markDirty = true, expectedGen, saveState = null }) {
+  async #saveUnlocked({ mergeDisk = true, markDirty = true, expectedGen, saveState = null, exclusive = false }) {
     this.#assertWritable('save');
     this.#assertUnlocked(expectedGen);
     const lock = await acquireFileLock(`${this.#path}.lock`);
@@ -1732,6 +1732,7 @@ export class KdbxVault {
         mode: 0o600,
         forbidGit: this.#forbidGit,
         workspaceDirs: this.#workspaceDirs,
+        exclusive,
       });
       if (saveState) saveState.diskCommitted = true;
       // lock() can run during the awaited write: touch no vault state after it.

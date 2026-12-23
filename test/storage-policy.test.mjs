@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  existsSync,
   chmodSync,
   linkSync,
   mkdirSync,
@@ -706,7 +707,11 @@ test('UnlockManager supports unattended keyfile, sealed relock timer, and one-sh
     assert.equal(sealedUm.shouldNotifyLocked(), true);
     assert.equal(sealedUm.shouldNotifyLocked(), false);
 
-    await sealedUm.unlock('sealed-passphrase');
+    // A wrong path or a disk that is not there is an error with the path, never a new empty vault.
+    await assert.rejects(sealedUm.unlock('sealed-passphrase'), (err) => err.vaultMissing === true && err.message.includes(join(dir, 'sealed.enc')));
+    assert.equal(existsSync(join(dir, 'sealed.enc')), false);
+    assert.deepEqual(await sealedUm.unlock('sealed-passphrase', { create: true }), { unlocked: true, mode: 'sealed', created: true });
+    await assert.rejects(sealedUm.unlock('other', { create: true }), /already a vault/);
     assert.equal(sealedVault.isUnlocked(), true);
     assert.ok(scheduledCb);
     scheduledCb();

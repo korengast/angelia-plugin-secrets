@@ -147,25 +147,34 @@ export class UnlockManager {
     }
   }
 
-  async unlock(passphraseInput) {
+  /**
+   * Opens the vault. A missing file is an error, never a new empty vault: the path can be wrong, or its disk not there.
+   * @param {any} passphraseInput @param {{ create?: boolean }} [opts] create: the owner asked for a new vault by name
+   */
+  async unlock(passphraseInput, { create = false } = {}) {
     const passBuf = toSecretBuffer(passphraseInput, 'passphrase');
     try {
-      if (this.#hasVaultOrBootstrap()) {
+      const present = this.#hasVaultOrBootstrap();
+      if (present) {
+        if (create) throw Object.assign(new Error(`there is already a vault at ${this.#vault.path}; it was not changed`), { status: 409 });
         await this.#vault.open(passBuf);
-      } else if (this.#allowCreate) {
+      } else if (create && this.#allowCreate) {
         await this.#vault.create(passBuf);
       } else {
         const err = new Error(
           this.#vault?.readOnly === true
             ? `read-only vault file does not exist (${this.#vault.path}); a read-only vault is never created`
-            : `vault file does not exist and auto-creation is disabled for synced vaults (${this.#vault.path}); run rebootstrap or restore remote vault`,
+            : !this.#allowCreate
+              ? `vault file does not exist and auto-creation is disabled for synced vaults (${this.#vault.path}); run rebootstrap or restore remote vault`
+              : `vault file does not exist: ${this.#vault.path}. Nothing was created. Check vault.path in the policy, and that its disk is there`,
         );
         err.status = 409;
+        err.vaultMissing = true;
         throw err;
       }
       this.#notifiedLocked = false;
       this.#armRelockTimer();
-      return { unlocked: true, mode: this.#mode };
+      return { unlocked: true, mode: this.#mode, ...(present ? {} : { created: true }) };
     } finally {
       zeroBuffer(passBuf);
     }

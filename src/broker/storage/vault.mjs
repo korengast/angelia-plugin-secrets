@@ -45,3 +45,8 @@ export const VAULT_STORAGE_METHODS = Object.freeze([
   'save',
   'status',
 ]);
+
+/** A new vault never replaces a file that landed at its path in the meantime (a restore, a sync tool, a second start). */
+export function vaultIsThere(err, path) {
+  return err?.code === 'EEXIST' ? Object.assign(new Error(`there is already a vault file at ${path}; it was not changed`), { code: 'EEXIST', status: 409 }) : err;
+}

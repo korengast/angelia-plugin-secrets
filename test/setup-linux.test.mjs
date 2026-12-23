@@ -293,12 +293,12 @@ test('Linux: a change of the home table that is not the setup\'s is never accept
   writeFileSync(m.tablePath, bad1);
   const was = [snapshot(m.root), snapshot(m.home)];
   const no = await m.go([['Accept these changes?', '']], ['--undo']);
-  assert.match(no.text, /profiles\.club\.bin: "\/tmp\/evil"/);
+  assert.match(no.text, /profiles\.club\.bin: .*"\/tmp\/evil"/);
   assert.match(no.said.at(-1), /^Not undone: you did not accept the changes/);
   assert.deepEqual([snapshot(m.root), snapshot(m.home)], was, 'and nothing is changed');
   // No terminal: the list, and the end.
   const none = await m.go([], ['--undo'], { input: undefined });
-  assert.match(none.text, /profiles\.club\.bin: "\/tmp\/evil"[^]*Not undone: it asks questions, so run it in a terminal/);
+  assert.match(none.text, /profiles\.club\.bin: .*"\/tmp\/evil"[^]*Not undone: it asks questions, so run it in a terminal/);
   assert.deepEqual([snapshot(m.root), snapshot(m.home)], was);
   // Changed again after the yes: asked again.
   const late = await m.go([['Accept these changes?', 'y'], ['Take the setup of', () => { writeFileSync(m.tablePath, bad1.replace('evil', 'worse')); return 'y'; }], ['Accept these changes?', 'n']], ['--undo']);

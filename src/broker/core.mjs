@@ -3366,7 +3366,7 @@ export class BrokerCore {
           ok: false,
           invalidPassphrase: false,
           status: err?.status ?? 500,
-          json: { ok: false, error: 'vault unlock failed due to storage or internal error' },
+          json: { ok: false, error: err?.vaultMissing ? err.message : 'vault unlock failed due to storage or internal error' },
         };
       }
       this.#resetUnlockLockout();
@@ -5220,13 +5220,13 @@ export class BrokerCore {
       }
       const passBuf = Buffer.from(body.passphrase, 'utf8');
       try {
-        const res = await this.#unlockManager.unlock(passBuf);
+        const res = await this.#unlockManager.unlock(passBuf, { create: body.create === true });
         this.#resetUnlockLockout();
-        this.#recordPostMutationAudit({ op: 'admin-unlock', caller: 'admin', verdict: 'ok' });
+        this.#recordPostMutationAudit({ op: 'admin-unlock', caller: 'admin', verdict: 'ok', ...(res.created ? { detail: 'a new vault was created' } : {}) });
         return { status: 200, json: { ok: true, ...res } };
       } catch (err) {
         this.#recordPostMutationAudit({ op: 'admin-unlock', caller: 'admin', verdict: 'failed', detail: err.message });
-        return { status: 403, json: { ok: false, error: err.message } };
+        return { status: 403, json: { ok: false, error: err.message, ...(err.vaultMissing ? { vaultMissing: true } : {}) } };
       } finally {
         zeroBuffer(passBuf);
       }
