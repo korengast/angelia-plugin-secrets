@@ -35,7 +35,10 @@ export async function runSetup(argv, deps = {}) {
     out('Nothing is set up: run this in a terminal of your own, not in an agent.');
     return 1;
   }
-  if (!deps.input && !(process.stdin.isTTY && process.stdout.isTTY)) {
+  // An undo without a terminal shows what it would accept, and stops at its first question.
+  const noAnswer = async () => { throw new Stopped('it asks questions, so run it in a terminal'); };
+  const input = deps.input ?? (process.stdin.isTTY && process.stdout.isTTY ? null : args[0] === '--undo' ? { line: noAnswer, secret: noAnswer } : undefined);
+  if (input === undefined) {
     out('Nothing is set up: the setup asks questions, so run it in a terminal.');
     return 1;
   }
@@ -48,7 +51,7 @@ export async function runSetup(argv, deps = {}) {
   if (!deps.signal) for (const s of signals) process.on(s, onSignal);
   // A closed terminal must not end the setup in the middle of the undo.
   if (!deps.out) process.stdout.on('error', () => {});
-  const ui = createUi({ input: deps.input ?? terminalInput({ signal }), out });
+  const ui = createUi({ input: input ?? terminalInput({ signal }), out });
   const o = {
     run, env, home: userInfo().homedir, uid: process.getuid?.() ?? -1, ...deps, ui, signal, check: args[0] === '--check', undoOnly: args[0] === '--undo',
   };

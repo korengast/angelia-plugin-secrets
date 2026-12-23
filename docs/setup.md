@@ -26,6 +26,7 @@ umask 022 && git clone https://github.com/korengast/angelia-plugin-secrets /opt/
 The setup checks the computer and tests that your phone gets a page. It asks which chat is yours, which profiles may log in, and where your passwords are. Then it shows what it will do and asks `Go?`. If something fails, or you press Ctrl-C, it puts everything back.
 
 - `--check` shows the plan and changes nothing. `--undo` takes the last setup back. A vault with logins always stays.
+- **`--undo` on a server** goes back to the routing table in the home of `angelia`. It lists what changes in that table and asks before it accepts it: an agent without a sandbox could have changed that file. If you changed `/etc/angelia/routing.yaml` or the rules after the setup, your file is kept next to the old place as `....kept-<time>`, and the last lines say what to copy.
 - **Update:** `git pull` in the clone, then the same command. It renews only the code. Your rules stay as they are.
 
 **What you decide**

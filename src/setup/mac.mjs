@@ -11,7 +11,8 @@ import { parseYamlLite } from '../broker/yaml-lite.mjs';
 import { checkSecretsConfig } from '../plugin/checks.mjs';
 import { passwordCandidates } from '../plugin/keychain-unlock.mjs';
 import { MIN_ANGELIA, MIN_NODE, PLUGIN_ID, angeliaCli, isAlive, packageOf, readStatus, waitForPlugin } from './angelia.mjs';
-import { NotReady, askChat, askNewPassword, askOldPassword, askProfiles, draggedPath, finishOldRun, isPlainText, runSteps, sayHowToAnswer, undoLast } from './common.mjs';
+import { linesOf } from './accept-lines.mjs';
+import { NotReady, acceptOnUndo, askChat, askNewPassword, askOldPassword, askProfiles, draggedPath, finishOldRun, isPlainText, runSteps, sayHowToAnswer, undoLast } from './common.mjs';
 import { Stopped } from './ask.mjs';
 import { BROKER_REFS, buildChromeLogin } from './chrome-login.mjs';
 import { Journal, sha256, undo } from './journal.mjs';
@@ -21,7 +22,7 @@ import { openOnMac } from './people.mjs';
 import { macPolicy } from './policies.mjs';
 import { findProgram, lastLine, versionAtLeast } from './run.mjs';
 import { editTable, loadAngelia, tableFacts } from './table-tool.mjs';
-import { setUpTailscale } from './tailscale.mjs';
+import { removeOldTest, setUpTailscale } from './tailscale.mjs';
 
 const KEYCHAIN_SERVICE = 'angelia-secrets';
 /** HOME: the tool finds the login Keychain through it. */
@@ -69,11 +70,16 @@ export async function setUpMac(o) {
   const cli = angeliaCli((args, opts) => run(program, args, { env: { ...env, ANGELIA_CONFIG: table }, ...opts }));
   const angelia = await loadAngelia(pkg.root);
   const did = (journal, name) => journal.data.ops.some((x) => x.op === name);
+  const accepting = acceptOnUndo({
+    ui, cli, table,
+    ours: (journal) => {
+      const op = journal.data.ops.find((x) => x.op === 'table');
+      return op ? linesOf(op.changes.map(reversed), angelia.loadConfigText(op.undone ? readFileSync(op.path, 'utf8') : op.before, op.path)) : () => false;
+    },
+  });
   const undoRun = (j) => undo(j, {
     handlers: { vault: undoVault, keychain: (op, ctx) => undoKeychain(op, ctx, { run, security, home }), table: (op) => undoTable(op, angelia) },
-    settle: async (journal) => {
-      if (did(journal, 'accept')) await cli.acceptOurs();
-    },
+    settle: accepting.settle,
     // Angelia's rules name what is in its folder, so they are written when the setup's own folder is gone.
     after: async (journal) => {
       const accept = journal.data.ops.find((x) => x.op === 'accept');
@@ -81,8 +87,10 @@ export async function setUpMac(o) {
       if (did(journal, 'restart')) await cli.must(['restart'], { timeoutMs: 180_000 });
     },
   });
-  if (!o.check) await finishOldRun(ui, at.backup, undoRun);
-  if (o.undoOnly) return undoLast(ui, at.backup, undoRun);
+  const testNote = join(stateDir, 'secrets-setup.phone-test');
+  if (!o.check) await removeOldTest({ run, path: env.PATH ?? '', platform: 'darwin', note: testNote });
+  if (!o.check) await finishOldRun(ui, at.backup, undoRun, accepting.ask);
+  if (o.undoOnly) return undoLast(ui, at.backup, undoRun, accepting.ask);
 
   const facts = readFacts(angelia, table);
   const waiting = await cli.pending();
@@ -104,7 +112,7 @@ export async function setUpMac(o) {
   // ---- 2. questions ----
   const chat = await askChat(ui, facts);
   const drop = await setUpTailscale({
-    ui, run, path: env.PATH ?? '', platform: 'darwin', signal,
+    ui, run, path: env.PATH ?? '', platform: 'darwin', signal, note: testNote,
     send: async (text) => (await run(program, ['send', chat.chat, text], { env: { ...env, ANGELIA_CONFIG: table }, timeoutMs: 60_000 })).code === 0,
   });
   const profiles = await askProfiles(ui, facts, chat);
@@ -142,7 +150,7 @@ export async function setUpMac(o) {
           journal.writeFile(at.policy, policy, { mode: 0o600 });
         }],
         ['the routing table', () => writeTable({ journal, angelia, table, changes })],
-        ['accepted, and the profiles know the new rules', () => acceptAll(journal, cli)],
+        ['accepted, and the profiles know the new rules', () => acceptAll(journal, cli, linesOf(changes, angelia.loadConfigText(readFileSync(table, 'utf8'), table)))],
         ['Angelia', () => restart({ ui, journal, cli, stateDir, oldPid: status.pid, wantOpen: autoOpen, waitMs: o.waitMs })],
       ],
     });
@@ -339,6 +347,8 @@ function writeTable({ journal, angelia, table, changes }) {
   });
 }
 
+const reversed = (c) => (c.set ? { drop: c.set } : { take: c.add, value: c.value });
+
 function undoTable(op, angelia) {
   return angelia.withTableLock(op.path, 'undoing the setup of the secrets plugin', () => {
     const now = readFileSync(op.path, 'utf8');
@@ -348,16 +358,16 @@ function undoTable(op, angelia) {
       return null;
     }
     // The owner changed it since: only the setup's own lines go.
-    const back = op.changes.map((c) => (c.set ? { drop: c.set } : { take: c.add, value: c.value })).reverse();
+    const back = op.changes.map(reversed).reverse();
     const had = tableFacts(angelia.loadConfigText(op.before, op.path)).privatePaths;
     angelia.writeTable(op.path, editTable(angelia.yaml, now, back.filter((c) => !(c.take && had.includes(c.value)))));
     return 'The routing table was changed after the setup, so only the plugin was taken out of it';
   });
 }
 
-async function acceptAll(journal, cli) {
+async function acceptAll(journal, cli, ours) {
   const op = journal.add({ op: 'accept', compiled: [] });
-  await cli.acceptOurs();
+  await cli.acceptOurs(ours);
   await cli.compile({ before: (names) => { op.compiled = names; journal.save(); } });
 }
 

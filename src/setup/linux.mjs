@@ -11,9 +11,10 @@ import { basename, dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { KdbxVault } from '../broker/storage/kdbx.mjs';
 import { parseYamlLite } from '../broker/yaml-lite.mjs';
+import { isPluginCode, linesOf } from './accept-lines.mjs';
 import { MIN_ANGELIA, MIN_NODE, PLUGIN_ID, angeliaCli, isAlive, packageOf, waitForPlugin } from './angelia.mjs';
 import { Stopped } from './ask.mjs';
-import { NotReady, askChat, askOldPassword, askProfiles, draggedPath, finishOldRun, isPlainText, runSteps, sayHowToAnswer, undoLast } from './common.mjs';
+import { NotReady, acceptOnUndo, askChat, askOldPassword, askProfiles, draggedPath, finishOldRun, isPlainText, runSteps, sayHowToAnswer, undoLast } from './common.mjs';
 import { Journal, sha256, undo, writeFileWhole } from './journal.mjs';
 import { oldVaultNote } from './old-vault.mjs';
 import { PACKAGE_ROOT, copyItems, itemsHash, payloadItems } from './payload.mjs';
@@ -21,7 +22,7 @@ import { isBoxed } from './people.mjs';
 import { linuxPolicy } from './policies.mjs';
 import { lastLine, versionAtLeast } from './run.mjs';
 import { editTable } from './table-tool.mjs';
-import { setUpTailscale } from './tailscale.mjs';
+import { removeOldTest, setUpTailscale } from './tailscale.mjs';
 
 const USER = 'angelia';
 const BROKER = 'angelia-secrets';
@@ -34,10 +35,6 @@ const LOGIN_UNITS = ['angelia-login-browser.socket', 'angelia-login-session.sock
 const SYSTEM_ENV = { PATH: '/usr/sbin:/usr/bin:/sbin:/bin', HOME: '/root', LANG: 'C.UTF-8', DEBIAN_FRONTEND: 'noninteractive' };
 const LONG = 20 * 60_000;
 const PROGRAMS = { 'claude-code': 'claude', grok: 'grok', pi: 'pi', codex: 'codex', agy: 'agy' };
-/** Changes of the table that this setup makes, as `angelia accept --check` names them. */
-const OURS = [
-  /^plugins: (?:new|removed)$/, /^plugins\.secrets[:.]/, /^plugin secrets: /, /^turn_origin[:.]/, /^profiles\..+\.(?:sandbox|permission_mode|bin|cwd): /,
-];
 const BWRAP = '/usr/local/lib/claude-bwrap/bwrap';
 const APPARMOR = '/etc/apparmor.d/claude-bwrap';
 const MANAGED = '/etc/claude-code/managed-settings.json';
@@ -106,8 +103,8 @@ export async function setUpLinux(o) {
   const asUser = (cmd, args, { table = homeTable, ...opts } = {}) => sys('/usr/sbin/runuser', ['-u', USER, '--', '/usr/bin/env', '-i',
     `HOME=${who.home}`, `USER=${USER}`, `LOGNAME=${USER}`, 'LANG=C.UTF-8', `PATH=${who.home}/.local/bin:/usr/local/bin:/usr/bin:/bin`,
     `XDG_RUNTIME_DIR=/run/user/${who.uid}`, `ANGELIA_CONFIG=${table}`, cmd, ...args], opts);
-  const oldCli = angeliaCli((args, opts) => asUser('angelia', args, opts), { ours: OURS });
-  const newCli = angeliaCli((args, opts) => sys(P('/usr/local/sbin/angelia-daemon'), ['run', 'angelia', ...args], opts), { ours: OURS });
+  const oldCli = angeliaCli((args, opts) => asUser('angelia', args, opts));
+  const newCli = angeliaCli((args, opts) => sys(P('/usr/local/sbin/angelia-daemon'), ['run', 'angelia', ...args], opts));
   const readAsUser = async (path) => {
     const r = await asUser('/usr/bin/cat', [path]);
     return r.code === 0 ? r.out : null;
@@ -126,9 +123,18 @@ export async function setUpLinux(o) {
 
   const c = { o, ui, P, sys, must, who, asUser, oldCli, newCli, readAsUser, writeAsUser, statusNow, homeTable, etcTable };
   const backup = P('/var/lib/angelia-secrets-setup');
-  const undoRun = (j) => undo(j, undoPlan(c));
-  if (!o.check) await finishOldRun(ui, backup, undoRun);
-  if (o.undoOnly) return undoLast(ui, backup, undoRun);
+  // A first setup goes back to the table in the home, which an agent could have changed. An update stays with the one in /etc.
+  const isFirst = (j) => j.data.what === 'setup';
+  const accepting = acceptOnUndo({
+    ui, cli: oldCli, table: homeTable,
+    sure: async (j) => Boolean(j.data.homeTable) && sha256(await readAsUser(homeTable) ?? '') === j.data.homeTable,
+  });
+  const undoRun = (j) => undo(j, undoPlan(c, isFirst(j) ? { cli: oldCli, accept: accepting.settle } : { cli: newCli, accept: () => newCli.acceptOurs() }));
+  const ask = async (j) => { if (isFirst(j)) await accepting.ask(j); };
+  const testNote = P('/var/lib/angelia-secrets-setup.phone-test');
+  if (!o.check) await removeOldTest({ run: sys, path: '', platform: 'linux', linuxDirs: o.linuxDirs, note: testNote });
+  if (!o.check) await finishOldRun(ui, backup, undoRun, ask);
+  if (o.undoOnly) return undoLast(ui, backup, undoRun, ask);
 
   if (existsSync(P(etcTable))) return updateLinux({ c, backup, undoRun, now, signal });
   const oldVault = oldPolicyNote(P);
@@ -136,12 +142,16 @@ export async function setUpLinux(o) {
   if (existsSync(P(POLICY))) throw new NotReady('there is a policy at /etc/angelia-secrets/policy.yaml, but no table at /etc/angelia/routing.yaml: a setup by hand is not finished. Finish it with docs/linux-guide.md, or move the policy away');
   if (existsSync(P(VAULT)) && !hasVault(P)) throw new NotReady(`there is a folder ${VAULT} without a vault that this setup knows. It can hold an older vault with entries (vault.enc). Look at it. If you do not need it here, move the whole folder away, and keep it`);
 
-  const version = /^angelia (\S+)/m.exec((await asUser('angelia', ['--version'])).out)?.[1];
-  if (!version) throw new NotReady(`Angelia is not installed for the user "${USER}". Set it up first: https://useangelia.com`);
+  // Root installs this version, and the user's own program names it: only a plain release number counts.
+  const said = /^angelia (\S+)/m.exec((await asUser('angelia', ['--version'])).out)?.[1];
+  if (!said) throw new NotReady(`Angelia is not installed for the user "${USER}". Set it up first: https://useangelia.com`);
+  if (!/^\d+\.\d+\.\d+$/.test(said)) throw new NotReady(`Angelia names its version ${said.slice(0, 40)}, which is no release. Run as the user "${USER}": angelia update`);
+  const version = said;
   if (!versionAtLeast(version, MIN_ANGELIA)) throw new NotReady(`Angelia ${version} is too old. Run as the user "${USER}": angelia update`);
   const status = await statusNow();
   if (!status || !isAlive(Number(status.pid))) throw new NotReady('Angelia does not run. Start it first, and send it a message to see that it answers');
   if (status.config && status.config !== homeTable) throw new NotReady(`Angelia uses the table ${status.config}, and this setup knows only ${homeTable}`);
+  const checked = await readAsUser(homeTable);
   const facts = await readFacts(c);
   if (facts.secrets) throw new NotReady('the routing table has the secrets plugin already, set up by hand. Take it out first, or finish it with docs/linux-guide.md');
   if ((await oldCli.pending()).lines.length > 0) throw new NotReady(`the routing table has changes that you did not accept yet. As the user "${USER}", look at them with "angelia accept --check", then accept them or take them out`);
@@ -156,7 +166,7 @@ export async function setUpLinux(o) {
   // ---- 2. questions ----
   const chat = await askChat(ui, facts);
   await setUpTailscale({
-    ui, run: sys, path: '', platform: 'linux', signal, linuxDirs: o.linuxDirs,
+    ui, run: sys, path: '', platform: 'linux', signal, linuxDirs: o.linuxDirs, note: testNote,
     send: async (text) => (await asUser('angelia', ['send', chat.chat, text], { timeoutMs: 60_000 })).code === 0,
   });
   const byName = new Map(facts.profiles.map((p) => [p.name, p]));
@@ -177,6 +187,7 @@ export async function setUpLinux(o) {
 
     // ---- 3. work, while the old service still runs ----
     const journal = Journal.start(backup, { now: now(), what: 'setup' });
+    let ours;
     await runSteps({
       ui, journal, signal, undoRun,
       steps: [
@@ -187,11 +198,11 @@ export async function setUpLinux(o) {
           journal.makeDir(P('/etc/angelia-secrets'), 0o750);
           journal.writeFile(P('/etc/angelia-secrets/policy.yaml'), policy, { mode: 0o640 });
         }],
-        ['the routing table, now in /etc/angelia', () => writeEtcTable(c, journal, { facts, chat, boxed })],
+        ['the routing table, now in /etc/angelia', async () => { ours = await writeEtcTable(c, journal, { facts, chat, boxed, checked }); }],
         ['the vault service and the login browser', () => installBroker(c, journal, vault)],
         ['the plugin', () => installPlugin(c, journal)],
         ['your profiles may reach the vault service', () => openSockets(c, journal, profiles.map((p) => byName.get(p.name)))],
-        ['accepted, and the profiles know the new rules', () => acceptAll(c, journal, boxed)],
+        ['accepted, and the profiles know the new rules', () => acceptAll(c, journal, { also: boxed, ours })],
         ['Tailscale lets the vault service show its form', () => setOperator(c, journal)],
         ['Playwright, for your agents', () => installPlaywright(c, journal)],
         ['Angelia', () => changeService(c, journal, status.pid)],
@@ -371,9 +382,11 @@ const yamlOf = (P) => {
   return createRequire(join(pkg.root, 'package.json'))('yaml');
 };
 
-async function writeEtcTable({ P, readAsUser, asUser, homeTable, etcTable, who }, journal, { facts, chat, boxed }) {
+async function writeEtcTable({ P, readAsUser, asUser, homeTable, etcTable, who }, journal, { facts, chat, boxed, checked }) {
   const text = await readAsUser(homeTable);
   if (text === null) throw new Error(`${homeTable} cannot be read`);
+  if (text !== checked) throw new Error(`${homeTable} was changed while the setup ran. Look at the change (angelia accept --check), then run the setup again`);
+  journal.data.homeTable = sha256(text);
   const yaml = yamlOf(P);
   const raw = yaml.parse(text);
   const changes = [];
@@ -395,22 +408,26 @@ async function writeEtcTable({ P, readAsUser, asUser, homeTable, etcTable, who }
     { set: ['plugins', PLUGIN_ID], value: { enabled: true, config: { mode: 'broker', agent_socket: '/run/angelia-secrets/agent.sock', approval_chat: chat.chat, owners: chat.owners } } },
   );
   journal.makeDir(dirname(P(etcTable)), 0o755);
-  journal.writeFile(P(etcTable), editTable(yaml, text, changes), { mode: 0o640, uid: 0, gid: who.gid });
+  const table = editTable(yaml, text, changes);
+  journal.writeFile(P(etcTable), table, { mode: 0o640, uid: 0, gid: who.gid });
+  return linesOf(changes, yaml.parse(table));
 }
 
+const unitFile = (u) => `/etc/systemd/system/${u}`;
 const INSTALLED = [
   '/usr/local/bin/angelia-secrets', '/usr/local/bin/angelia-secrets-admin', '/usr/local/sbin/angelia-daemon', '/etc/tmpfiles.d/angelia-secrets.conf',
-  '/etc/angelia-secrets/angelia-daemon.service.example', ...['angelia.service', ...BROKER_UNITS, ...LOGIN_UNITS].map((u) => `/etc/systemd/system/${u}`),
+  '/etc/angelia-secrets/angelia-daemon.service.example', ...['angelia.service', ...BROKER_UNITS, ...LOGIN_UNITS].map(unitFile),
 ];
 
-async function installBroker({ P, must, sys }, journal, vault) {
+/** @param {any} c @param {Journal} journal @param {any} vault null: a later run @param {{ login?: boolean }} [opts] login: with the login browser */
+async function installBroker({ P, must, sys }, journal, vault, { login = true } = {}) {
   for (const p of INSTALLED) journal.keepFile(P(p));
   journal.keepTree(P('/opt/angelia-secrets'));
   for (const d of ['/etc/angelia-secrets', '/etc/angelia-secrets/scripts']) if (!existsSync(P(d))) journal.add({ op: 'dir', path: P(d) });
   // Undone in the other order: the services stop before the vault goes.
   const state = vault && vault.kind !== 'again' ? journal.add({ op: 'state', path: P(VAULT), copy: vault.kind === 'existing', sha256: null }) : null;
-  journal.add({ op: 'units', had: !vault });
-  const install = (...more) => must('/bin/bash', [join(PACKAGE_ROOT, 'deploy/install-broker.sh'), '--source', PACKAGE_ROOT, '--login-browser', '--daemon', ...more], { timeoutMs: LONG });
+  journal.add({ op: 'units', had: !vault, login });
+  const install = (...more) => must('/bin/bash', [join(PACKAGE_ROOT, 'deploy/install-broker.sh'), '--source', PACKAGE_ROOT, ...(login ? ['--login-browser'] : []), '--daemon', ...more], { timeoutMs: LONG });
   if (vault?.kind === 'existing') {
     // The accounts and folders first; the service starts when its vault is in place.
     await install();
@@ -469,12 +486,12 @@ async function openSockets({ readAsUser, writeAsUser }, journal, profiles) {
   }
 }
 
-async function acceptAll({ newCli }, journal, also = []) {
+async function acceptAll({ newCli }, journal, { also = [], ours = undefined } = {}) {
   // Only a table that does not load is an error here. Before the accept, check-config also warns that the plugin
   // is not loaded, or "failed to load": that is normal, and the accept is the step that is missing.
   await newCli.must(['check-config']);
   const op = journal.add({ op: 'accept', compiled: [] });
-  await newCli.acceptOurs();
+  await newCli.acceptOurs(ours);
   await newCli.compile({ also, before: (names) => { op.compiled = names; journal.save(); } });
 }
 
@@ -515,7 +532,8 @@ async function waitForPluginNow({ o, statusNow, oldPid }) {
 
 // ---- the undo ----
 
-function undoPlan({ P, sys, must, asUser, oldCli, newCli, readAsUser, writeAsUser, etcTable }) {
+/** @param {any} c @param {{ cli: any, accept: (journal: Journal) => Promise<any> }} back the Angelia whose table counts after the undo */
+function undoPlan({ P, sys, must, asUser, readAsUser, writeAsUser, homeTable, etcTable }, { cli, accept }) {
   const find = (journal, name) => journal.data.ops.find((x) => x.op === name);
   /** Is the vault worth keeping: does it hold more than the setup made? */
   const isUsed = (op) => {
@@ -525,7 +543,21 @@ function undoPlan({ P, sys, must, asUser, oldCli, newCli, readAsUser, writeAsUse
   const quiet = async (cmd, args) => { await sys(cmd, args, { timeoutMs: 180_000 }); };
   return {
     handlers: {
-      service: () => must(P('/usr/local/sbin/angelia-daemon'), ['off'], { timeoutMs: 180_000 }).then(() => null),
+      service: async () => {
+        const daemon = P('/usr/local/sbin/angelia-daemon');
+        if (existsSync(daemon)) {
+          await must(daemon, ['off'], { timeoutMs: 180_000 });
+          return;
+        }
+        // An earlier try took this program away: the same without it.
+        await quiet('/usr/bin/systemctl', ['disable', '--now', 'angelia.service']);
+        await quiet('/usr/bin/systemctl', ['stop', 'angelia.service']);
+        if ((await sys('/usr/bin/systemctl', ['is-active', '--quiet', 'angelia.service'])).code === 0) throw new Error('the service "angelia" does not stop. Look at: systemctl status angelia');
+        const noted = P('/etc/angelia/user-units');
+        const units = existsSync(noted) ? readFileSync(noted, 'utf8').split('\n').filter((u) => /^angelia[\w@.-]*\.(?:service|timer)$/.test(u)) : [];
+        for (const u of units) await asUser('/usr/bin/systemctl', ['--user', 'enable', '--now', u], { timeoutMs: 180_000 });
+        rmSync(noted, { force: true });
+      },
       playwright: async ({ path }) => { await asUser('/usr/bin/rm', ['-rf', path]); },
       operator: async ({ old }) => { await must('/usr/bin/tailscale', ['set', `--operator=${old}`]); },
       sockets: async ({ path, made }) => {
@@ -553,16 +585,20 @@ function undoPlan({ P, sys, must, asUser, oldCli, newCli, readAsUser, writeAsUse
       },
       apparmor: () => quiet('/usr/sbin/apparmor_parser', ['-R', APPARMOR]),
     },
+    aside: {
+      [P(etcTable)]: (kept) => `You changed the routing table after the setup, so it is kept as ${kept}. Angelia uses ${homeTable} again, without those changes. `
+        + `To keep them, copy them by hand from the one file to the other (not the blocks "turn_origin" and "plugins"). Then, as the user "${USER}": angelia accept && angelia restart`,
+      [P(POLICY)]: (kept) => `You changed the rules after the setup, so they are kept as ${kept}. A new setup writes new rules; copy your changes into them by hand`,
+    },
     settle: async (journal) => {
       const units = find(journal, 'units');
       if (units) await must('/usr/bin/systemctl', ['daemon-reload']);
-      if (units?.had) await quiet('/usr/bin/systemctl', ['try-restart', 'angelia-secrets.service', 'angelia-login-browser.service']);
-      if (find(journal, 'accept')) await (existsSync(P(etcTable)) ? newCli : oldCli).acceptOurs();
+      if (units?.had) await quiet('/usr/bin/systemctl', ['try-restart', 'angelia-secrets.service', ...(units.login === false ? [] : ['angelia-login-browser.service'])]);
+      if (find(journal, 'accept')) await accept(journal);
     },
     after: async (journal) => {
-      const accept = find(journal, 'accept');
-      const now = existsSync(P(etcTable)) ? newCli : oldCli;
-      if (accept) await now.compile({ also: accept.compiled });
+      const accepted = find(journal, 'accept');
+      if (accepted) await cli.compile({ also: accepted.compiled });
       if (find(journal, 'service')) await asUser('/usr/bin/systemctl', ['--user', 'restart', 'angelia'], { timeoutMs: 180_000 });
       if (find(journal, 'restart')) await must('/usr/bin/systemctl', ['restart', 'angelia'], { timeoutMs: 180_000 });
     },
@@ -583,25 +619,30 @@ async function updateLinux({ c, backup, undoRun, now, signal }) {
   const oldVault = oldPolicyNote(P);
   if (oldVault) ui.say(oldVault);
   const items = payloadItems();
-  const brokerOld = itemsHash(P('/opt/angelia-secrets'), BROKER_ITEMS) !== itemsHash(PACKAGE_ROOT, BROKER_ITEMS) || INSTALLED.some((p) => !existsSync(P(p)));
+  // The owner took it away (install-broker.sh --uninstall-login-browser), so it does not come back by itself.
+  const login = LOGIN_UNITS.some((u) => existsSync(P(unitFile(u))));
+  const wanted = INSTALLED.filter((p) => login || !LOGIN_UNITS.some((u) => p === unitFile(u)));
+  if (!login) ui.say('The login browser was removed from this server, so it stays away. To have it again: deploy/install-broker.sh --login-browser --daemon --enable');
+  const brokerOld = itemsHash(P('/opt/angelia-secrets'), BROKER_ITEMS) !== itemsHash(PACKAGE_ROOT, BROKER_ITEMS) || wanted.some((p) => !existsSync(P(p)));
+  const brokerText = login ? 'the vault service and the login browser' : 'the vault service';
   const pluginOld = itemsHash(`${who.home}/.angelia/plugins/${PLUGIN_ID}`, items) !== itemsHash(PACKAGE_ROOT, items);
   if (!brokerOld && !pluginOld) {
     ui.say('Already set up, nothing changed.');
     return;
   }
-  ui.say(`Secrets is set up. This run renews: ${[brokerOld && 'the vault service and the login browser', pluginOld && 'the plugin'].filter(Boolean).join(', ')}. Your rules, your vault and the routing table stay as they are.`);
+  ui.say(`Secrets is set up. This run renews: ${[brokerOld && brokerText, pluginOld && 'the plugin'].filter(Boolean).join(', ')}. Your rules, your vault and the routing table stay as they are.`);
   if (o.check) {
     ui.say('Nothing was changed (--check).');
     return;
   }
-  if ((await c.newCli.pending()).lines.some((l) => !l.startsWith('plugin secrets: '))) throw new NotReady('the routing table has changes that you did not accept yet: angelia-daemon run angelia accept --check');
+  if ((await c.newCli.pending()).lines.some((l) => !isPluginCode(l))) throw new NotReady('the routing table has changes that you did not accept yet: angelia-daemon run angelia accept --check');
   if (!await ui.yes('Go? It ends the answers that your agents write at this moment.')) throw new Stopped();
   const before = await statusNow();
   const journal = Journal.start(backup, { now: now(), what: 'update' });
   await runSteps({
     ui, journal, signal, undoRun,
     steps: [
-      ...(brokerOld ? [/** @type {[string, () => any]} */ (['the vault service and the login browser', () => installBroker(c, journal, null)])] : []),
+      ...(brokerOld ? [/** @type {[string, () => any]} */ ([brokerText, () => installBroker(c, journal, null, { login })])] : []),
       ...(pluginOld ? [/** @type {[string, () => any]} */ (['the plugin', () => installPlugin(c, journal)])] : []),
       ['accepted, and the profiles know the new rules', () => acceptAll(c, journal)],
       ['Angelia runs with the new code', async () => {

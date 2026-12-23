@@ -1,8 +1,9 @@
 // The parts of the setup that both systems share: questions, an unfinished run, and the undo.
 
 import { Stopped } from './ask.mjs';
+import { isPluginCode } from './accept-lines.mjs';
 import { isAlive } from './angelia.mjs';
-import { Journal, undo } from './journal.mjs';
+import { Journal, startOf, undo } from './journal.mjs';
 import { directChats, loginProfiles, ownersFor, secretsOffAt } from './people.mjs';
 
 /** A reason to stop before anything was changed. */
@@ -99,23 +100,67 @@ export async function askOldPassword(ui, open) {
   }
 }
 
-/** A run that did not end (a power cut): offers to put things back first. */
-export async function finishOldRun(ui, root, undoRun) {
+/** Is it still the process that wrote this journal? A number alone can belong to another program after a restart. */
+function stillRuns({ pid, started }) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid || !isAlive(pid)) return false;
+  const now = startOf(pid);
+  return !started || !now || now === started;
+}
+
+/**
+ * The accept of an undo. `ask` comes before the first change: it shows what the undo will accept, and stops without a
+ * yes. `settle` accepts that, and asks again when something else is there by then.
+ * @param {{ ui: any, cli: any, table: string, ours?: (journal: Journal) => (line: string) => boolean, sure?: (journal: Journal) => Promise<boolean> }} o
+ *   ours: the lines that need no question; sure: the setup failed right now, and nobody changed the table meanwhile
+ */
+export function acceptOnUndo({ ui, cli, table, ours = () => () => false, sure = async () => false }) {
+  const seen = new Map();
+  const did = (journal) => journal.data.ops.some((x) => x.op === 'accept');
+  const agree = async (journal, lines) => {
+    const mine = ours(journal);
+    const open = lines.filter((l) => !isPluginCode(l) && !mine(l) && !seen.get(journal.dir)?.includes(l));
+    if (open.length > 0) {
+      ui.say(`Going back accepts these changes of the routing table ${table}. An agent could have written some of them, so read each one:`);
+      for (const l of open) ui.say(`  ${l}`);
+      if (!await ui.yes('Accept these changes?', false)) throw new Stopped(`you did not accept the changes of ${table}. Correct the table, then run the setup with --undo again`);
+    }
+    seen.set(journal.dir, lines);
+  };
+  return {
+    ask: async (journal) => {
+      if (did(journal)) await agree(journal, (await cli.pending()).lines);
+    },
+    settle: async (journal) => {
+      if (!did(journal)) return;
+      const { lines, fingerprint } = await cli.pending();
+      if (lines.length === 0) return;
+      if (seen.has(journal.dir) || !await sure(journal)) await agree(journal, lines);
+      await cli.must(['accept', '--expect', fingerprint]);
+    },
+  };
+}
+
+/** A run that did not end (a power cut): offers to put things back first. `ask(journal)`: questions before the first change. */
+export async function finishOldRun(ui, root, undoRun, ask = async (_journal) => {}) {
   for (const j of Journal.list(root).filter((x) => x.data.state !== 'done').reverse()) {
-    if (j.data.state === 'running' && j.data.pid !== process.pid && isAlive(j.data.pid)) throw new NotReady('the setup already runs in another window');
+    if (stillRuns(j.data)) {
+      throw new NotReady(`the setup already runs in another window (process ${j.data.pid}). Is that process something else? Then set "pid" to 0 in ${j.dir}/journal.json and run this again`);
+    }
     ui.say('An earlier run of the setup stopped half way.');
     if (!await ui.yes('Put everything back as it was before that run?')) throw new Stopped('the earlier run has to go back first');
+    await ask(j);
     await report(ui, await undoRun(j));
   }
 }
 
 /** --undo: takes the last finished run back. */
-export async function undoLast(ui, root, undoRun) {
+export async function undoLast(ui, root, undoRun, ask = async (_journal) => {}) {
   const last = Journal.list(root).at(-1);
   if (!last) {
     ui.say('There is nothing to undo.');
     return;
   }
+  await ask(last);
   if (!await ui.yes(`Take the setup of ${last.dir.split('/').pop()} back?`, false)) throw new Stopped();
   await report(ui, await undoRun(last));
 }

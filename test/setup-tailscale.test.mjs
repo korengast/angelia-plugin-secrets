@@ -1,11 +1,11 @@
 // The Tailscale part of the setup: what is missing, and the proof that another device opens the page.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { Stopped, createUi, terminalInput } from '../src/setup/ask.mjs';
-import { lookAtTailscale, provePhone, setUpTailscale, whoOpened } from '../src/setup/tailscale.mjs';
+import { lookAtTailscale, provePhone, removeOldTest, setUpTailscale, whoOpened } from '../src/setup/tailscale.mjs';
 import { LAPTOP, PHONE, SELF, fakeTailscale, opens } from './helpers/fake-tailscale.mjs';
 import { makeTempDir } from './helpers/index.mjs';
 import { bad, scripted } from './helpers/setup-home.mjs';
@@ -84,6 +84,31 @@ test('Ctrl-C and an error also remove the page', async (t) => {
 
   const failing = async (cmd, args) => (args.includes('--bg') ? bad('serve is not enabled on your tailnet') : ts.answer(args));
   await assert.rejects(provePhone({ ui: s.ui, run: failing, bin, canSkip: true }), /serve is not enabled/);
+});
+
+test('a phone test that a power cut ended is cleaned up by the next run, and nothing else is', async (t) => {
+  const { ts, run, bin, dir } = make(t);
+  const note = join(dir, 'note');
+  const clean = () => removeOldTest({ run, path: dir, platform: 'darwin', note });
+  await clean();
+  assert.deepEqual(ts.log, [], 'without a note Tailscale is not even asked');
+  // The page is open, and the power goes: what is on the disk at that moment is all that the next run has.
+  let cut;
+  const s = scripted([['I wait', async (...a) => { cut = { note: readFileSync(note, 'utf8'), serve: structuredClone(ts.serve) }; return opens(ts, PHONE)(...a); }]]);
+  assert.equal(await provePhone({ ui: s.ui, run, bin, canSkip: false, note, clean }), true);
+  assert.ok(!existsSync(note));
+  writeFileSync(note, cut.note);
+  ts.serve = cut.serve;
+  await clean();
+  assert.equal(ts.serve.Web['box.tail0000.ts.net:8443'], undefined);
+  assert.ok(!existsSync(note));
+  // Something else has the port by now.
+  const other = { Web: { 'box.tail0000.ts.net:8443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' } } } } };
+  writeFileSync(note, cut.note);
+  ts.serve = structuredClone(other);
+  await clean();
+  assert.deepEqual(ts.serve, other);
+  assert.ok(!existsSync(note));
 });
 
 test('it asks again until all is there; a Mac can skip, a server cannot', async (t) => {

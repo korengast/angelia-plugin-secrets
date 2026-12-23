@@ -3,14 +3,12 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { isPluginCode } from './accept-lines.mjs';
 import { lastLine } from './run.mjs';
 
 export const MIN_ANGELIA = '0.4.48';
 export const MIN_NODE = '24.7.0';
 export const PLUGIN_ID = 'secrets';
-
-/** Changes of the table that this setup makes, as `angelia accept --check` names them. */
-const OURS = [/^plugins: new$/, /^plugins: removed$/, /^plugins\.secrets[:.]/, /^plugin secrets: /, /^defaults\.private_paths: /];
 
 /** The folder of the package behind an `angelia` program; null when it is something else. */
 export function packageOf(program) {
@@ -26,9 +24,8 @@ export function packageOf(program) {
 
 /**
  * @param {(args: string[], opts?: any) => Promise<{ code: number, out: string, err: string }>} call runs `angelia <args>`
- * @param {{ ours?: RegExp[] }} [opts]
  */
-export function angeliaCli(call, { ours = OURS } = {}) {
+export function angeliaCli(call) {
   const must = async (args, opts) => {
     const r = await call(args, opts);
     if (r.code !== 0) throw new Error(`angelia ${args[0]} ${args[1] ?? ''}`.trim() + ` failed: ${lastLine(r)}`);
@@ -44,11 +41,14 @@ export function angeliaCli(call, { ours = OURS } = {}) {
       if (lines.length > 0 && !fingerprint) throw new Error('angelia accept --check gave an answer that this setup does not know');
       return { lines, fingerprint };
     },
-    /** Accepts exactly the setup's own changes, or fails: somebody else's change is never accepted here. */
-    async acceptOurs() {
+    /**
+     * Accepts the setup's own changes (and the plugin's code), or fails: somebody else's change is never accepted here.
+     * @param {(line: string) => boolean} [ours]
+     */
+    async acceptOurs(ours = () => false) {
       const { lines, fingerprint } = await cli.pending();
       if (lines.length === 0) return;
-      const other = lines.find((l) => !ours.some((re) => re.test(l)));
+      const other = lines.find((l) => !isPluginCode(l) && !ours(l));
       if (other) throw new Error(`the routing table has another change that nobody accepted (${other.slice(0, 120)})`);
       await must(['accept', '--expect', fingerprint]);
     },

@@ -136,9 +136,9 @@ test('Mac: the plugin is on for the approval chat, and the last lines say how to
 test('Mac: the plan says which agents can open the folder, and Enter does not store the password', async (t) => {
   const boxed = 'sandbox: true\n    permission_mode: acceptEdits\n';
   const table = TABLE.replace('  club:\n', `  boxed:\n    cwd: ~/.angelia/workspace/profiles/shop\n    ${boxed}  other:\n    cwd: ~/.angelia/workspace/profiles/shop\n    ${boxed}  club:\n`)
-    .replace('profile: assistant }', 'profile: assistant }\n  - { platform: telegram, chat: "-1000000000001", profile: other, backend: grok }');
+    .replace('profile: assistant }', 'profile: assistant }\n  - { platform: whatsapp, chat: "120363000000000002@g.us", profile: other, backend: grok }');
   const m = await mac(t, { table });
-  const r = await m.go(answers(m, { auto: '' }));
+  const r = await m.go([['Which profiles may ask', '1'], ...answers(m, { auto: '' })]);
   assert.equal(r.code, 0, r.text);
   assert.ok(!/no agent can open/i.test(r.text));
   assert.match(r.text, /An agent with a shell and no sandbox can: it could read it, and change the rules/);

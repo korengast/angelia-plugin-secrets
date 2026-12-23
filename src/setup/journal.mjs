@@ -1,12 +1,13 @@
 // What the setup changed, written down before each change, so an error, Ctrl-C or a power cut can be undone.
 // One folder per run: journal.json and the copies of the files as they were.
 
+import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync, chownSync, closeSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync,
   rmSync, rmdirSync, writeFileSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
@@ -33,6 +34,23 @@ export function writeFileWhole(path, bytes, { mode = 0o600, uid, gid } = {}) {
   }
 }
 
+/**
+ * When the process `pid` started, as a text that no later process with the same number has. null: it cannot be read.
+ * @param {number} pid @param {string} [platform]
+ */
+export function startOf(pid, platform = process.platform) {
+  try {
+    if (platform === 'linux') {
+      // The name of the program is in brackets and can hold anything; the start time is field 22.
+      const ticks = readFileSync(`/proc/${pid}/stat`, 'utf8').split(')').pop()?.trim().split(' ')[19];
+      return ticks ? `${readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()} ${ticks}` : null;
+    }
+    return execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], { env: { LC_ALL: 'C', TZ: 'UTC' }, encoding: 'utf8', timeout: 5000 }).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 const statOf = (path) => lstatSync(path, { throwIfNoEntry: false });
 
 export class Journal {
@@ -50,7 +68,7 @@ export class Journal {
     let dir = join(root, stamp);
     for (let n = 2; existsSync(dir); n++) dir = join(root, `${stamp}-${n}`);
     mkdirSync(dir, { mode: 0o700 });
-    const j = new Journal(dir, { version: 1, what, state: 'running', pid: process.pid, ops: made.map((path) => ({ op: 'dir', path })) });
+    const j = new Journal(dir, { version: 1, what, state: 'running', pid: process.pid, started: startOf(process.pid), ops: made.map((path) => ({ op: 'dir', path })) });
     j.save();
     return j;
   }
@@ -152,19 +170,26 @@ export class Journal {
   }
 }
 
-/** The changes that every system has. Each can run twice. A text it returns is told to the owner. */
+/** The changes that every system has. Each can run twice (a power cut). A text it returns is told to the owner. */
 const COMMON = {
   dir({ path }) {
     try {
       rmdirSync(path);
     } catch { /* not empty, or gone */ }
   },
-  file(op, { dir }) {
+  file(op, { dir, journal, aside }) {
     const st = statOf(op.path);
     const now = st?.isFile() ? sha256(readFileSync(op.path)) : null;
     if (op.before && now === op.before.sha256) return undefined;
-    if (!op.before && now === null) return undefined;
+    if (!op.before && now === null) return op.kept && existsSync(op.kept) ? aside[op.path]?.(op.kept) : undefined;
     // null: the setup stopped before it wrote, and there was a file: it is as it was, or gone.
+    if (now !== op.after && now !== null && aside[op.path]) {
+      // A next setup makes this file itself, so it cannot stay; the owner's changes in it are not lost.
+      for (let n = 1; !op.kept || existsSync(op.kept); n++) op.kept = `${op.path}.kept-${basename(dir)}${n > 1 ? `-${n}` : ''}`;
+      journal.save();
+      renameSync(op.path, op.kept);
+      return aside[op.path](op.kept);
+    }
     if (now !== op.after && now !== null) return `${op.path} was changed after the setup, so it stays as it is now`;
     if (!op.before) {
       rmSync(op.path, { force: true });
@@ -198,22 +223,29 @@ const COMMON = {
 
 /**
  * Undoes a run, the last change first. Then `settle` runs once (for example: accept the old table), the folder
- * of the run goes, and `after` runs (what must see the disk without it).
+ * of the run goes, and `after` runs (what must see the disk without it). A change that went back is not touched again
+ * by a later try. `aside`: files that go to another name when they were changed after the setup, each with what to tell the owner.
  * @param {Journal} journal
- * @param {{ handlers?: Record<string, (op: any, ctx: any) => any>, settle?: (journal: Journal) => Promise<any>, after?: (journal: Journal) => Promise<any> }} [opts]
+ * @param {{ handlers?: Record<string, (op: any, ctx: any) => any>, aside?: Record<string, (kept: string) => string>,
+ *   settle?: (journal: Journal) => Promise<any>, after?: (journal: Journal) => Promise<any> }} [opts]
  * @returns {Promise<string[]>} what did not go back, one line each
  */
-export async function undo(journal, { handlers = {}, settle, after } = {}) {
+export async function undo(journal, { handlers = {}, aside = {}, settle, after } = {}) {
   const notes = [];
   journal.data.state = 'undoing';
   journal.data.pid = process.pid;
+  journal.data.started = startOf(process.pid);
   journal.save();
   const all = { ...COMMON, ...handlers };
   let failed = false;
   for (const op of [...journal.data.ops].reverse()) {
     try {
-      const note = await all[op.op]?.(op, { dir: journal.dir, journal });
-      if (note) notes.push(note);
+      if (!op.undone) {
+        op.note = await all[op.op]?.(op, { dir: journal.dir, journal, aside }) ?? undefined;
+        op.undone = true;
+        journal.save();
+      }
+      if (op.note) notes.push(op.note);
     } catch (err) {
       failed = true;
       notes.push(`${op.path ?? op.op}: ${err?.message ?? err}`);

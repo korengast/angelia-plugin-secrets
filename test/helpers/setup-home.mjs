@@ -46,12 +46,12 @@ const lines = [];
 const j = (v) => JSON.stringify(v);
 for (const k of new Set([...Object.keys(acc.table), ...Object.keys(cfg)])) {
   if (j(acc.table[k]) === j(cfg[k])) continue;
-  if (k === 'defaults') lines.push('defaults.private_paths: ' + j(cfg.defaults?.private_paths));
+  if (k === 'defaults') lines.push('defaults.private_paths: ' + (j(cfg.defaults?.private_paths) ?? 'removed'));
   else if (k === 'plugins') lines.push('plugins.secrets: ' + (cfg.plugins?.secrets ? 'new' : 'removed'));
   else if (k === 'turn_origin') lines.push('turn_origin: ' + (cfg.turn_origin ? 'new' : 'removed'));
   else if (k === 'profiles') {
     for (const n of Object.keys(cfg.profiles)) for (const f of new Set([...Object.keys(cfg.profiles[n]), ...Object.keys(acc.table.profiles[n] ?? {})])) {
-      if (j(cfg.profiles[n][f]) !== j(acc.table.profiles[n]?.[f])) lines.push('profiles.' + n + '.' + f + ': ' + j(cfg.profiles[n][f]));
+      if (j(cfg.profiles[n][f]) !== j(acc.table.profiles[n]?.[f])) lines.push('profiles.' + n + '.' + f + ': ' + (j(cfg.profiles[n][f]) ?? 'removed'));
     }
   } else lines.push(k + ': changed');
 }

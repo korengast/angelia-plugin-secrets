@@ -66,7 +66,11 @@ async function server(t, { table = TABLE, restricted = '1', on = () => null } = 
       return ok();
     },
     apparmor_parser: () => ok(),
-    systemctl: (args) => (args[0] === 'restart' ? (started(), ok()) : ok()),
+    systemctl: (args) => {
+      if (args[0] === 'is-active') return m.service === 'system' ? ok() : bad();
+      if (args[0] === 'restart') started();
+      return ok();
+    },
     tailscale: (args) => {
       if (args[0] === 'debug') return ok(JSON.stringify({ OperatorUser: m.operator }));
       if (args[0] === 'set') { m.operator = args[1].split('=')[1]; return ok(); }
@@ -79,7 +83,7 @@ async function server(t, { table = TABLE, restricted = '1', on = () => null } = 
       const code = join(root, 'opt/angelia-secrets');
       rmSync(code, { recursive: true, force: true });
       for (const i of ['package.json', 'bin', 'src', 'vendor', 'deploy/linux']) cpSync(join(PACKAGE_ROOT, i), join(code, i), { recursive: true });
-      for (const u of UNITS) file(`/etc/systemd/system/${u}`, u);
+      for (const u of UNITS.filter((x) => args.includes('--login-browser') || !x.includes('login'))) file(`/etc/systemd/system/${u}`, u);
       for (const p of ['/usr/local/bin/angelia-secrets', '/usr/local/bin/angelia-secrets-admin', '/usr/local/sbin/angelia-daemon', '/etc/tmpfiles.d/angelia-secrets.conf', '/etc/angelia-secrets/angelia-daemon.service.example']) file(p, 'x', 0o755);
       mkdirSync(join(root, 'etc/angelia-secrets/scripts'), { recursive: true });
       mkdirSync(join(root, 'var/lib/angelia-secrets'), { recursive: true });
@@ -103,7 +107,7 @@ async function server(t, { table = TABLE, restricted = '1', on = () => null } = 
       while (/^[A-Z_]+=/.test(rest[0])) { const [k, ...v] = rest.shift().split('='); env[k] = v.join('='); }
       const [cmd, ...more] = rest;
       if (cmd === 'angelia') {
-        if (more[0] === '--version') return ok('angelia 0.4.48 (abc)');
+        if (more[0] === '--version') return ok(`angelia ${m.version ?? '0.4.48'} (abc)`);
         return cli(more, env.ANGELIA_CONFIG, env);
       }
       if (cmd === '/usr/bin/node') return realRun(process.execPath, more, { ...opts, env });
@@ -130,6 +134,7 @@ async function server(t, { table = TABLE, restricted = '1', on = () => null } = 
     ['Send this address', 'y'], ['I wait until', opens(ts, PHONE)], ['Turn the sandbox on for these profiles', 'y'], ['Turn the sandbox on for these too', 'y'],
     ...(restricted === '1' ? [['WHOLE server', 'y']] : []), ['Where are your passwords', '1'], ...last,
   ];
+  m.undo = [['Accept these changes?', 'y'], ['Take the setup of', 'y']];
   return m;
 }
 
@@ -215,10 +220,102 @@ test('Linux: an update renews the code and keeps the rules; --undo goes back', a
   assert.equal((await m.go([['Take the setup of', 'y']], ['--undo'])).code, 0);
   assert.deepEqual([snapshot(m.root), snapshot(m.home, [...SKIP, '.angelia/compiled'])], older);
 
-  const u = await m.go([['Take the setup of', 'y']], ['--undo']);
+  const u = await m.go(m.undo, ['--undo']);
   assert.equal(u.code, 0, u.text);
+  assert.deepEqual(u.left, []);
+  assert.match(u.text, /profiles\.assistant\.sandbox/, 'the owner sees what goes back');
   assert.deepEqual([m.service, m.operator, m.userRestart], ['user', 'old-operator', true]);
   assert.deepEqual([snapshot(m.root, STAYS), snapshot(m.home, SKIP)], start);
+});
+
+test('Linux: --undo comes to an end after the owner changed the table, also at a second try, and a new setup works', async (t) => {
+  let broken = null;
+  const m = await server(t, { on: (name, args) => (broken?.(name, args) ? bad('no power') : null) });
+  const start = snapshot(m.home, SKIP);
+  const own = '\n# my new chat\n';
+  const edited = async () => {
+    const r = await m.go(m.answers());
+    assert.equal(r.code, 0, r.text);
+    writeFileSync(m.etc, readFileSync(m.etc, 'utf8') + own);
+    writeFileSync(join(m.root, 'etc/angelia-secrets/policy.yaml'), `${readFileSync(join(m.root, 'etc/angelia-secrets/policy.yaml'), 'utf8')}${own}`);
+  };
+  const back = (u) => {
+    assert.equal(u.code, 0, u.text);
+    assert.match(u.text, /You changed the routing table after the setup, so it is kept as \S+\/etc\/angelia\/routing\.yaml\.kept-\S+\. [^]*copy them by hand/);
+    for (const f of [/kept as (\S+routing\.yaml\.kept-[\dTZ-]+)/, /kept as (\S+policy\.yaml\.kept-[\dTZ-]+)/]) assert.ok(readFileSync(f.exec(u.text)[1], 'utf8').endsWith(own));
+    assert.ok(!existsSync(m.etc) && !existsSync(join(m.root, 'usr/local/sbin/angelia-daemon')));
+    assert.deepEqual([m.service, m.operator, m.userRestart], ['user', 'old-operator', true]);
+    assert.deepEqual(snapshot(m.home, SKIP), start);
+    assert.ok(!existsSync(join(m.root, 'var/lib/angelia-secrets-setup')), 'no journal is left');
+  };
+  await edited();
+  back(await m.go(m.undo, ['--undo']));
+
+  // The accept at the end fails the first time; the second try says again where the table is.
+  await edited();
+  broken = (name, args) => name === 'runuser' && args.includes('--expect');
+  const half = await m.go(m.undo, ['--undo']);
+  assert.match(half.text, /no power[^]*with --undo to try again/);
+  broken = null;
+  back(await m.go([['Put everything back', 'y'], ['Accept these changes?', 'y']], ['--undo']));
+
+  // As an earlier version of this setup left it: the program for the old service is gone, the table is still there.
+  await edited();
+  const dir = join(m.root, 'var/lib/angelia-secrets-setup');
+  const file = join(dir, readdirSync(dir)[0], 'journal.json');
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), state: 'undoing', started: undefined, pid: 2 ** 22 + 1 }));
+  rmSync(join(m.root, 'usr/local/sbin/angelia-daemon'));
+  m.service = 'user';
+  back(await m.go([['Put everything back', 'y'], ['Accept these changes?', 'y']], ['--undo']));
+
+  assert.equal((await m.go(m.answers())).code, 0);
+});
+
+test('Linux: a change of the home table that is not the setup\'s is never accepted without a question', async (t) => {
+  // While the setup asks: an agent gives itself another program.
+  const m = await server(t);
+  const before = snapshot(m.root, STAYS);
+  const bad1 = TABLE.replace('  club:\n', '  club:\n    bin: /tmp/evil\n');
+  const r = await m.go(m.answers([['Go?', () => { writeFileSync(m.tablePath, bad1); return 'y'; }]]));
+  assert.match(r.said.at(-1), /routing\.yaml was changed while the setup ran/);
+  assert.deepEqual(snapshot(m.root, STAYS), before);
+  writeFileSync(m.tablePath, TABLE);
+
+  // Between the setup and the undo.
+  assert.equal((await m.go(m.answers())).code, 0);
+  writeFileSync(m.tablePath, bad1);
+  const was = [snapshot(m.root), snapshot(m.home)];
+  const no = await m.go([['Accept these changes?', '']], ['--undo']);
+  assert.match(no.text, /profiles\.club\.bin: "\/tmp\/evil"/);
+  assert.match(no.said.at(-1), /^Not undone: you did not accept the changes/);
+  assert.deepEqual([snapshot(m.root), snapshot(m.home)], was, 'and nothing is changed');
+  // No terminal: the list, and the end.
+  const none = await m.go([], ['--undo'], { input: undefined });
+  assert.match(none.text, /profiles\.club\.bin: "\/tmp\/evil"[^]*Not undone: it asks questions, so run it in a terminal/);
+  assert.deepEqual([snapshot(m.root), snapshot(m.home)], was);
+  // Changed again after the yes: asked again.
+  const late = await m.go([['Accept these changes?', 'y'], ['Take the setup of', () => { writeFileSync(m.tablePath, bad1.replace('evil', 'worse')); return 'y'; }], ['Accept these changes?', 'n']], ['--undo']);
+  assert.match(late.text, /\/tmp\/worse[^]*you did not accept/);
+  assert.deepEqual(late.left, []);
+});
+
+test('Linux: a login browser that the owner removed stays away', async (t) => {
+  const m = await server(t);
+  assert.equal((await m.go(m.answers())).code, 0);
+  for (const u of UNITS.filter((x) => x.includes('login'))) rmSync(join(m.root, 'etc/systemd/system', u));
+  const same = await m.go([]);
+  assert.match(same.text, /login browser was removed from this server, so it stays away[^]*nothing changed/);
+  writeFileSync(join(m.root, 'opt/angelia-secrets/package.json'), '{}');
+  m.setStatus(1);
+  m.calls.length = 0;
+  const up = await m.go([['Go?', '']]);
+  assert.equal(up.code, 0, up.text);
+  assert.match(up.text, /renews: the vault service\./);
+  const install = m.calls.filter((c) => c.includes('install-broker.sh'));
+  assert.ok(install.length === 1 && !install[0].includes('--login-browser'), install.join());
+  const dir = join(m.root, 'var/lib/angelia-secrets-setup');
+  const j = JSON.parse(readFileSync(join(dir, readdirSync(dir).at(-1), 'journal.json'), 'utf8'));
+  assert.equal(j.ops.find((o) => o.op === 'units').login, false);
 });
 
 test('Linux: a failure before and after the switch puts everything back', async (t) => {
@@ -266,7 +363,7 @@ test('Linux: a KeePass file is copied read-only; its password is in no argument 
   assert.ok(!JSON.stringify([m.calls, r.said, r.asked]).includes(PASS));
   assert.deepEqual(readdirSync(join(m.root, 'run')), ['systemd'], 'the copy for the check is gone');
   assert.ok(!existsSync(join(m.root, 'etc/apparmor.d/claude-bwrap')), 'an Ubuntu without the limit is not changed');
-  assert.equal((await m.go([['Take the setup of', 'y']], ['--undo'])).code, 0);
+  assert.equal((await m.go(m.undo, ['--undo'])).code, 0);
   assert.ok(!existsSync(state));
 });
 
@@ -275,7 +372,7 @@ test('Linux: a vault with logins stays on --undo, and a new setup uses it again'
   assert.equal((await m.go(m.answers())).code, 0);
   const vault = join(m.root, 'var/lib/angelia-secrets/vault.kdbx');
   writeFileSync(vault, 'with logins');
-  const u = await m.go([['Take the setup of', 'y']], ['--undo']);
+  const u = await m.go(m.undo, ['--undo']);
   assert.match(u.text, /The vault has logins in it, so it stays/);
   const r = await m.go(m.answers().filter(([q]) => !q.startsWith('Where are')));
   assert.equal(r.code, 0, r.text);
@@ -351,6 +448,9 @@ test('Linux: what is not ready is said in one line', async (t) => {
   m.sudo = '(ALL) NOPASSWD: ALL';
   await no(/may use sudo/);
   m.sudo = 'User angelia is not allowed to run sudo on box.';
+  m.version = '0.4.48-old.1';
+  await no(/names its version 0\.4\.48-old\.1, which is no release/);
+  m.version = undefined;
   const check = await m.go([], ['--check']);
   assert.equal(check.code, 0, check.text);
   assert.match(check.text, /Nothing was changed/);
