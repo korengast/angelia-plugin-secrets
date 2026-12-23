@@ -937,7 +937,7 @@ function registerImpl(api, testOverrides) {
         void cancelLeakedDrops(scan, ctx.key).catch((err) => api.log?.(`drop leak guard error: ${cleanErrorText(err?.message || String(err))}`));
       }
       if (scan.residual) {
-        return { cancel: 'This message held a secret drop link in a form that could not be cut out, so it was not passed to the agent. The drop is being cancelled.' };
+        return { cancel: `This message held a secret link in a form that could not be cut out, so it was not passed to the agent.${scan.candidates.length > 0 ? ' The drop is being cancelled.' : ''}` };
       }
       // A quoted approval message: its code is for the owner, not for the agent.
       const clean = maskApprovalCodes(scan.changed ? scan.masked : ctx.text);

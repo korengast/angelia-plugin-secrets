@@ -594,7 +594,8 @@ export class TwoFactorStore {
   getPasskeyEnrollmentView(enrollToken) {
     this.#prunePasskeyEnrollments();
     const rec = this.#pendingPasskeys.get(enrollToken);
-    if (!rec) return null;
+    // A link works once; what it made waits for the admin.
+    if (!rec || rec.candidate) return null;
     return {
       enrollmentId: rec.enrollmentId,
       enrollToken: rec.enrollToken,
@@ -622,12 +623,19 @@ export class TwoFactorStore {
     return hosts;
   }
 
-  /** @param {any} enrollToken @param {Record<string, any>} [opts1] */
+  /**
+   * The page made a passkey. Who has the link can do that, so it approves nothing yet: it waits until the admin
+   * at the terminal confirms its id (confirmPasskeyEnrollment), and expires with the link.
+   * @param {any} enrollToken @param {Record<string, any>} [opts1]
+   */
   completePasskeyEnrollment(enrollToken, { credentialId, clientDataJSON, authenticatorData } = {}) {
     this.#prunePasskeyEnrollments();
     const rec = this.#pendingPasskeys.get(enrollToken);
     if (!rec) {
       throw new Error('unknown or expired passkey enrollment link');
+    }
+    if (rec.candidate) {
+      throw new Error('this link was used already; if that was not you, answer no in the terminal');
     }
     if (this.#now() > rec.expiresAt) {
       this.#pendingPasskeys.delete(enrollToken);
@@ -668,15 +676,46 @@ export class TwoFactorStore {
       throw new Error('WebAuthn registration credentialId mismatch');
     }
 
-    this.#pendingPasskeys.delete(enrollToken);
-    const saved = this.registerPasskey({
+    if (this.#data.passkeys.some((p) => p.credentialId === parsedAuth.credentialId)) {
+      throw new Error('this passkey is enrolled already');
+    }
+    rec.candidate = {
       credentialId: parsedAuth.credentialId,
       publicKeyPem: parsedAuth.publicKeyPem,
       rpId: rec.rpId,
       signCount: parsedAuth.signCount,
       label: rec.label,
-    });
-    return { ok: true, ...saved };
+    };
+    return { ok: true, status: 'waiting', credentialId: parsedAuth.credentialId, label: rec.label, rpId: rec.rpId };
+  }
+
+  #enrollmentById(enrollmentId) {
+    this.#prunePasskeyEnrollments();
+    return [...this.#pendingPasskeys.values()].find((r) => r.enrollmentId === enrollmentId) ?? null;
+  }
+
+  /** For the terminal: { status: 'open' | 'waiting' | 'gone', credentialId? }. */
+  passkeyEnrollmentStatus(enrollmentId) {
+    const rec = this.#enrollmentById(enrollmentId);
+    if (!rec) return { status: 'gone' };
+    return rec.candidate ? { status: 'waiting', credentialId: rec.candidate.credentialId } : { status: 'open' };
+  }
+
+  /** The admin compared the id. `credentialId` must be the one that waits, so the yes is for that key only. */
+  confirmPasskeyEnrollment({ enrollmentId, credentialId }) {
+    const rec = this.#enrollmentById(enrollmentId);
+    if (!rec?.candidate) throw new Error('no passkey waits for this confirmation (the link may have expired)');
+    if (credentialId !== rec.candidate.credentialId) throw new Error('that is not the id of the passkey that waits');
+    const saved = this.registerPasskey(rec.candidate);
+    this.#pendingPasskeys.delete(rec.enrollToken);
+    return saved;
+  }
+
+  /** Ends the link and forgets a passkey that waits. */
+  cancelPasskeyEnrollment(enrollmentId) {
+    const rec = this.#enrollmentById(enrollmentId);
+    if (rec) this.#pendingPasskeys.delete(rec.enrollToken);
+    return { cancelled: Boolean(rec) };
   }
 
   #totpFailures() {

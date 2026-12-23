@@ -9,8 +9,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { sha256Hex } from './helpers/index.mjs';
-
-
+import { softPasskey } from './helpers/passkey.mjs';
 const execFileAsync = promisify(execFile);
 import plugin from '../src/plugin/index.mjs';
 import { checkSecretsConfig } from '../src/plugin/checks.mjs';
@@ -1277,10 +1276,19 @@ assert.equal(r3.status, 403);
 
       // : admin CLI `2fa enroll-passkey` generates one-time WebAuthn enrollment URL and checks RP ID.
       let enrollCliOut = '';
+      const passkey = softPasskey();
       await runAdminCli(
         ['--socket', adminSocket, '2fa', 'enroll-passkey', '--origin', 'https://host.ts.net:9443', '--label', 'yubi'],
-        { stdout: (s) => { enrollCliOut += s; }, stderr: () => {} },
+        {
+          stdout: (s) => {
+            enrollCliOut += s;
+            const token = /\/2fa\/enroll\/([0-9a-f]{64})/.exec(s)?.[1];
+            if (token) twoFactorStore.completePasskeyEnrollment(token, passkey.create(twoFactorStore.getPasskeyEnrollmentView(token)));
+          },
+          stderr: () => {}, pollMs: 5, readSecret: async () => 'yes',
+        },
       );
+      assert.deepEqual(twoFactorStore.summary().passkeys.map((p) => p.label), ['yubi']);
       assert.equal(enrollCliOut.includes('https://host.ts.net:9443/2fa/enroll/'), true);
       assert.equal(enrollCliOut.includes('RP ID: host.ts.net'), true);
 

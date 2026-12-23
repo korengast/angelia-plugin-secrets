@@ -52,11 +52,11 @@ export function noticeText(notice, { lang, swipe }) {
   return [t.body, (swipe && t.swipe) || t.code].filter(Boolean).join('\n');
 }
 
-/** Codes of approval messages, as a quote brings them into an agent's turn. */
+/** Codes and 2FA links of approval messages, as a quote brings them into an agent's turn. */
 export function maskApprovalCodes(text) {
   return text
     .replace(/(\/secret\s+(?:approve|deny)\s+)[A-Z2-7]{4}(?:-[A-Z2-7]{4}){3}/g, '$1[hidden]')
-    .replace(/(\/2fa\/|2fa-token:)[0-9a-f]{64}/g, '$1[hidden]');
+    .replace(/(\/2fa\/(?:enroll\/)?|2fa-token:)[0-9a-f]{64}/g, '$1[hidden]');
 }
 
 /** { yes, choice } or null. Only the whole message counts: "yes, but ..." is not a yes. */

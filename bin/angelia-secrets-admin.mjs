@@ -265,7 +265,7 @@ export async function runAdminCli(argv, opts = {}) {
       '  drop list | drop cancel <id|all>',
       '  export-env <target>',
       '  export-angelia-env --dest <path> --keys <k1,k2> [--owner <user>]',
-      '  2fa status | 2fa enroll-totp [--label <label>] [--stdin] | 2fa enroll-passkey [--label <label>] [--origin <url>] [--rp-id <host>] | 2fa reset-lockout',
+      '  2fa status | 2fa enroll-totp [--label <label>] [--stdin] | 2fa enroll-passkey [--label <label>] [--origin <url>] [--rp-id <host>] [--stdin] | 2fa reset-lockout',
       '  audit [--limit <n>] | audit-prune [--keep <n>] [--offline --local-dir <dir>]',
     ].join('\n') + '\n');
     return 0;
@@ -555,7 +555,23 @@ export async function runAdminCli(argv, opts = {}) {
         ...(flags.origin ? { origin: flags.origin } : {}),
         ...(flags.rpId ? { rpId: flags.rpId } : {}),
       }));
-      stdout(`Passkey enrollment URL (one-time, single-use): ${begun.enrollUrl}\nRP ID: ${begun.rpId}\nExpires: ${new Date(begun.expiresAt).toISOString()}\n`);
+      stdout(`Open this link in the browser of the device that gets the passkey. It works once.\n${begun.enrollUrl}\nNever paste this link into a chat: who has it can make a passkey.\nRP ID: ${begun.rpId}\nExpires: ${new Date(begun.expiresAt).toISOString()}\nKeep this command open: it asks you to confirm the new passkey.\n`);
+      const { enrollmentId } = begun;
+      let state = { status: 'open' };
+      while (state.status === 'open') {
+        await new Promise((r) => { setTimeout(r, opts.pollMs ?? 1500); });
+        state = ensureOk(await call('POST', '/admin/2fa/passkey-status', { enrollmentId }));
+      }
+      if (state.status !== 'waiting') throw new Error('the link expired before a passkey was made; nothing was added');
+      stdout(`A passkey was made with the link. Its id:\n${state.credentialId}\nThe page on your device must show the same id.\n`);
+      const answer = (await readSecretPrompt({ useStdin: flags.stdin, prompt: 'Is it the same? Type yes to add it: ' })).trim().toLowerCase();
+      const accept = answer === 'yes';
+      const res = ensureOk(await call('POST', '/admin/2fa/confirm-passkey', { enrollmentId, credentialId: state.credentialId, accept }));
+      if (!accept) {
+        stderr('Not added. If the page on your device showed another id or an error, somebody else has used the link.\n');
+        return 1;
+      }
+      stdout(`Added passkey (${res.label})\n`);
       return 0;
     }
     if (sub === 'reset-lockout') {

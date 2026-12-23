@@ -196,6 +196,14 @@ function render(lang, r) {
 // Messages to the owner that are no request: { text, texts } for emitNotice. `text` is the English one.
 const both = (en, he) => ({ text: en, texts: { en, he: `${RTL}${he}` } });
 
+/** A new passkey or authenticator app can approve from now on. */
+export function newFactorNotice({ passkey, label, id = '' }) {
+  const clean = (s) => iso(String(s).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?').slice(0, 64));
+  const name = `${clean(label)}${id ? ` (id ${clean(id)})` : ''}`;
+  return both(`Secrets: a new ${passkey ? 'passkey' : 'authenticator app'} was added for 2FA: ${name}. It can approve requests from now on. If this was not you, send /secret lock and check the server.`,
+    `כספת: ${passkey ? 'נוסף מפתח גישה (passkey) חדש' : 'נוספה אפליקציית קודים חדשה'} ל-2FA: ${name}. מעכשיו אפשר לאשר איתו בקשות. אם זה לא אתה, שלח ${iso('/secret lock')} ובדוק את השרת.`);
+}
+
 /** 2FA stopped after wrong answers. `day`: only the codes of the app, for a day; else everything, for `minutes`. */
 export function twoFactorLockNotice({ day, minutes }) {
   const cmd = 'angelia-secrets-admin 2fa reset-lockout';

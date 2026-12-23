@@ -274,7 +274,13 @@ document.getElementById('enroll-btn').addEventListener('click', async () => {
       }),
     });
     const data = await res.json();
-    statusEl.textContent = res.ok ? ('Enrolled passkey: ' + data.credentialId) : ('Error: ' + (data.error || res.status));
+    statusEl.textContent = res.ok ? 'Not added yet. Compare this id with the one in the terminal, and answer there:' : ('Error: ' + (data.error || res.status));
+    if (res.ok) {
+      document.getElementById('enroll-btn').disabled = true;
+      const id = document.createElement('dd');
+      id.textContent = data.credentialId;
+      statusEl.appendChild(id);
+    }
   } catch (err) {
     statusEl.textContent = 'Passkey enrollment error: ' + (err && err.message ? err.message : String(err));
   }
@@ -507,7 +513,7 @@ export class Auth2faServer {
     if (req.method === 'GET' && getEnrollMatch) {
       const view = this.#twoFactorStore?.getPasskeyEnrollmentView?.(getEnrollMatch[1]) ?? null;
       if (!view) {
-        return sendHtml(res, 404, '<!doctype html><html><body>Passkey enrollment link not found or expired.</body></html>', nonce);
+        return sendHtml(res, 404, '<!doctype html><html><body>This link has expired or was used already. If you did not use it, answer no in the terminal.</body></html>', nonce);
       }
       return sendHtml(res, 200, renderEnrollPasskeyHtml(view, nonce), nonce);
     }
@@ -533,7 +539,8 @@ export class Auth2faServer {
             op: 'admin-2fa-enroll-passkey',
             caller: 'tailnet-2fa',
             target: resEnroll.credentialId,
-            verdict: 'ok',
+            verdict: 'waiting',
+            detail: 'waits for the admin at the terminal',
           });
         } catch (err) {
           // Best-effort post-enrollment audit.

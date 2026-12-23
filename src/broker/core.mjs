@@ -52,6 +52,7 @@ import { assertAbsoluteSafePath, readFileSafe, resolveUserIds, verifyParentDirSa
 import { sanitizeGDriveError } from './storage/sync-gdrive.mjs';
 import { zeroBuffer } from './storage/vault.mjs';
 import { DropServer } from './web/drop-server.mjs';
+import { newFactorNotice } from './approval-text.mjs';
 import { TunnelManager } from './web/tunnels.mjs';
 import { logMetadataOnly } from './security/fs-safe.mjs';
 
@@ -92,7 +93,7 @@ const MAIN_PID_CACHE_TTL_MS = 2000;
 const MAIN_PID_FAIL_CACHE_TTL_MS = 250;
 const MAX_NOTICE_SCRIPT_TASKS = 4;
 const SECURITY_ALERT_TYPES = new Set([
-  'security-alert', 'runner-reap-failed', 'tunnel-binary-missing', 'ask-lockout', '2fa-lockout', 'gdrive-auth-expired',
+  'security-alert', 'runner-reap-failed', 'tunnel-binary-missing', 'ask-lockout', '2fa-lockout', '2fa-new-factor', 'gdrive-auth-expired',
   'gdrive-conflict-check-degraded', 'gdrive-remote-kdf-over-limit', 'gdrive-remote-rekey',
   'kdbx-kdf-downgrade-refused', 'sync-error', 'vault-locked',
 ]);
@@ -5313,6 +5314,7 @@ export class BrokerCore {
           code: body?.code,
         });
         this.#recordPostMutationAudit({ op: 'admin-2fa-confirm-totp', caller: 'admin', verdict: 'ok' });
+        this.emitNotice({ type: '2fa-new-factor', ...newFactorNotice({ passkey: false, label: res.label }) });
         return { status: 200, json: { ok: true, ...res } };
       } catch (err) {
         return { status: 400, json: { ok: false, error: err.message } };
@@ -5368,6 +5370,30 @@ export class BrokerCore {
       }
     }
 
+    // The passkey that the page made: its state, and the yes or no of the admin who compared its id.
+    if (m === 'POST' && path === '/admin/2fa/passkey-status') {
+      if (!this.#twoFactorStore) return { status: 501, json: { ok: false, error: '2FA store is not enabled' } };
+      return { status: 200, json: { ok: true, ...this.#twoFactorStore.passkeyEnrollmentStatus(body?.enrollmentId) } };
+    }
+
+    if (m === 'POST' && path === '/admin/2fa/confirm-passkey') {
+      if (!this.#twoFactorStore) return { status: 501, json: { ok: false, error: '2FA store is not enabled' } };
+      const enrollmentId = body?.enrollmentId;
+      if (body?.accept !== true) {
+        const res = this.#twoFactorStore.cancelPasskeyEnrollment(enrollmentId);
+        this.#recordPostMutationAudit({ op: 'admin-2fa-enroll-passkey', caller: 'admin', target: String(enrollmentId ?? '').slice(0, 24), verdict: 'refused' });
+        return { status: 200, json: { ok: true, ...res } };
+      }
+      try {
+        const res = this.#twoFactorStore.confirmPasskeyEnrollment({ enrollmentId, credentialId: body?.credentialId });
+        this.#recordPostMutationAudit({ op: 'admin-2fa-enroll-passkey', caller: 'admin', target: res.credentialId, verdict: 'ok' });
+        this.emitNotice({ type: '2fa-new-factor', ...newFactorNotice({ passkey: true, label: res.label, id: res.credentialId }) });
+        return { status: 200, json: { ok: true, ...res } };
+      } catch (err) {
+        return { status: 400, json: { ok: false, error: err.message } };
+      }
+    }
+
     if (m === 'POST' && path === '/admin/2fa/enroll-passkey') {
       if (!this.#twoFactorStore) {
         return { status: 501, json: { ok: false, error: '2FA store is not enabled' } };
@@ -5387,6 +5413,7 @@ export class BrokerCore {
           label: body?.label,
         });
         this.#recordPostMutationAudit({ op: 'admin-2fa-enroll-passkey', caller: 'admin', target: res.credentialId, verdict: 'ok' });
+        this.emitNotice({ type: '2fa-new-factor', ...newFactorNotice({ passkey: true, label: res.label, id: res.credentialId }) });
         return { status: 200, json: { ok: true, ...res } };
       } catch (err) {
         return { status: 400, json: { ok: false, error: err.message } };

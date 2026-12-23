@@ -546,6 +546,8 @@ test('ask-2fa enforces verifyToken separation, persistent global lockout, Host/X
         assert.equal(finishResp.status, 200);
         const finishJson = await finishResp.json();
         assert.equal(finishJson.credentialId, regCredRawId.toString('base64url'));
+        assert.equal(finishJson.status, 'waiting');
+        store.confirmPasskeyEnrollment({ enrollmentId: begun.enrollmentId, credentialId: finishJson.credentialId });
 
         const pEnrolled = engine.createPending({
           kind: 'action',
