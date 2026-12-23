@@ -268,8 +268,8 @@ test('the money list: valid, on a dot boundary, a label with "bank", names', () 
   const all = MONEY_SITES.flatMap((s) => s.hosts);
   assert.equal(new Set(all).size, all.length, 'no host twice');
   for (const h of all) assert.ok(h === normAliasDomain(h), h);
-  for (const h of ['leumi.co.il', 'hb2.bankleumi.co.il', 'www.max.co.il', 'online.fidelity.com', 'secure.chase.com', 'my-bank.example', 'login.databank.example', 'mabanque.bnpparibas']) assert.equal(isMoneyHost(h), true, h);
-  for (const h of ['evilleumi.co.il', 'max.co.il.evil.example', 'climax.co.il', 'fidelity.com.example', 'site.example', 'co.il', 'com', '']) assert.equal(isMoneyHost(h), false, h);
+  for (const h of ['leumi.co.il', 'hb2.bankleumi.co.il', 'www.max.co.il', 'online.fidelity.com', 'secure.chase.com', 'my-bank.example', 'login.databank.example', 'mabanque.bnpparibas', 'www.paypal.com', 'login.fnx.co.il', 'card.apple.com', 'trade.thinkorswim.com', 'app.payboxapp.com']) assert.equal(isMoneyHost(h), true, h);
+  for (const h of ['evilleumi.co.il', 'max.co.il.evil.example', 'climax.co.il', 'fidelity.com.example', 'site.example', 'apple.com', 'amex.com', 'co.il', 'com', '']) assert.equal(isMoneyHost(h), false, h);
   assert.equal(isMoneyHost('pay.union.example', ['union.example']), true);
   assert.equal(isMoneyHost('reunion.example', ['union.example']), false);
   assert.equal(knownMoneySite('hb2.bankleumi.co.il').he, 'לאומי');
@@ -558,6 +558,15 @@ test('2FA: a swipe never approves, and says what does', async (t) => {
   assert.match(await h.say('כן', { to: a.msg.id }), /דורשת 2FA/);
   assert.equal((await h.run({ ...a.body, waitMs: 50 })).status, 'approval_pending');
   assert.equal(maskApprovalCodes(`x https://b.example/2fa/${'a'.repeat(64)} y`), 'x https://b.example/2fa/[hidden] y');
+});
+
+test('a weaker default level: the answer says which money sites keep asking', async (t) => {
+  const h = await plugin(t);
+  const note = /tag the vault entry "bank" or add the site to money_hosts/;
+  assert.match(await h.command_('policy set default window:8h'), note);
+  assert.match(await h.command_('policy set default none'), note);
+  assert.doesNotMatch(await h.command_('policy set default every'), note);
+  assert.doesNotMatch(await h.command_('policy set money every'), note);
 });
 
 test('language: the profile of the approval chat, else the default, else English', async (t) => {

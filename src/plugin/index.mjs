@@ -30,7 +30,7 @@ import { publicSuffixProblem } from '../broker/entry-select.mjs';
 import { autoUnlockFromKeychain } from './keychain-unlock.mjs';
 import { feedClaudeLoginCode, runGhLoginWithToken, verifyTmuxPaneExists } from './claude-login.mjs';
 import { isInstanceOwnerDm, ownerIdFromInbound } from './owner-gate.mjs';
-import { parsePolicyCommand } from './policy-command.mjs';
+import { parsePolicyCommand, weakDefaultNote } from './policy-command.mjs';
 import { LoginPageStore } from '../broker/login-pages.mjs';
 import { answerOriginRequest, runOriginRelayLoop } from './origin-relay.mjs';
 import { BrokerSocketClient, InProcessBrokerClient } from './socket-client.mjs';
@@ -1179,8 +1179,9 @@ function registerImpl(api, testOverrides) {
             await ctx.reply(`Policy ${parsed.edit.op} failed: ${res.json?.error || res.status}`);
             return;
           }
+          const note = weakDefaultNote(parsed.edit);
           await ctx.reply(res.json.changed
-            ? `Policy updated: ${res.json.changed}. Approval windows start again.\n${res.json.summary}`
+            ? `Policy updated: ${res.json.changed}. Approval windows start again.\n${note ? `${note}\n` : ''}${res.json.summary}`
             : res.json.summary);
           return;
         }

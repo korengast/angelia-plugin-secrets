@@ -1,4 +1,4 @@
-// Known sites of banks, credit cards and brokers. A login there asks the owner every time, also when the
+// Known sites of banks, credit cards, brokers, payment apps and pension funds. A login there asks the owner every time, also when the
 // vault entry has no money tag. Data only: { hosts, en, he? }. A host counts with all its subdomains.
 // The names are for the approval message. A site that is not here: `money_hosts` in the policy.
 
@@ -17,6 +17,9 @@ export const MONEY_SITES = Object.freeze([
   { hosts: ['mercantile.co.il'], en: 'Mercantile', he: 'מרכנתיל' },
   { hosts: ['onezerobank.com'], en: 'One Zero', he: 'וואן זירו' },
   { hosts: ['pepper.co.il'], en: 'Pepper', he: 'פפר' },
+  // Israel: payment apps
+  { hosts: ['bitpay.co.il'], en: 'Bit', he: 'ביט' },
+  { hosts: ['payboxapp.com'], en: 'PayBox', he: 'פייבוקס' },
   // Israel: credit cards
   { hosts: ['isracard.co.il'], en: 'Isracard', he: 'ישראכרט' },
   { hosts: ['max.co.il', 'leumi-card.co.il'], en: 'Max', he: 'מקס' },
@@ -30,6 +33,13 @@ export const MONEY_SITES = Object.freeze([
   { hosts: ['altshul.co.il', 'as-invest.co.il'], en: 'Altshuler Shaham', he: 'אלטשולר שחם' },
   { hosts: ['analyst.co.il'], en: 'Analyst', he: 'אנליסט' },
   { hosts: ['colmex.co.il', 'colmexpro.com'], en: 'Colmex', he: 'קולמקס' },
+  { hosts: ['bit2c.co.il'], en: 'Bit2C' },
+  // Israel: insurance and pension
+  { hosts: ['migdal.co.il'], en: 'Migdal', he: 'מגדל' },
+  { hosts: ['harel-group.co.il'], en: 'Harel', he: 'הראל' },
+  { hosts: ['clalbit.co.il'], en: 'Clal Insurance', he: 'כלל ביטוח' },
+  { hosts: ['menoramivt.co.il'], en: 'Menora Mivtachim', he: 'מנורה מבטחים' },
+  { hosts: ['fnx.co.il'], en: 'The Phoenix', he: 'הפניקס' },
   // International: banks
   { hosts: ['chase.com', 'jpmorgan.com'], en: 'Chase' },
   { hosts: ['bankofamerica.com'], en: 'Bank of America' },
@@ -43,10 +53,13 @@ export const MONEY_SITES = Object.freeze([
   { hosts: ['ally.com'], en: 'Ally' },
   { hosts: ['goldmansachs.com', 'marcus.com', 'marcus.co.uk'], en: 'Goldman Sachs' },
   { hosts: ['morganstanley.com'], en: 'Morgan Stanley' },
+  { hosts: ['usaa.com'], en: 'USAA' },
+  { hosts: ['navyfederal.org'], en: 'Navy Federal' },
+  { hosts: ['synchrony.com', 'synchronybank.com'], en: 'Synchrony' },
   { hosts: ['mercury.com'], en: 'Mercury' },
   { hosts: ['chime.com'], en: 'Chime' },
   { hosts: ['sofi.com'], en: 'SoFi' },
-  { hosts: ['hsbc.com', 'hsbc.co.uk', 'hsbc.com.hk'], en: 'HSBC' },
+  { hosts: ['hsbc.com', 'hsbc.co.uk', 'hsbc.com.hk', 'hsbc.co.il'], en: 'HSBC' },
   { hosts: ['barclays.com', 'barclays.co.uk', 'barclaycard.co.uk', 'barclaycardus.com'], en: 'Barclays' },
   { hosts: ['lloydsbank.com', 'lloydsbank.co.uk'], en: 'Lloyds Bank' },
   { hosts: ['halifax.co.uk', 'halifax-online.co.uk'], en: 'Halifax' },
@@ -93,12 +106,22 @@ export const MONEY_SITES = Object.freeze([
   { hosts: ['discover.com', 'discovercard.com'], en: 'Discover' },
   { hosts: ['visa.com', 'mastercard.com', 'mastercard.us'], en: 'the card network', he: 'חברת האשראי' },
   { hosts: ['dinersclub.com', 'diners.co.il'], en: 'Diners Club', he: 'דיינרס' },
+  { hosts: ['card.apple.com'], en: 'Apple Card' },
+  { hosts: ['creditkarma.com'], en: 'Credit Karma' },
+  // International: payments
+  { hosts: ['paypal.com'], en: 'PayPal' },
+  { hosts: ['venmo.com'], en: 'Venmo' },
+  { hosts: ['cash.app'], en: 'Cash App' },
+  { hosts: ['klarna.com'], en: 'Klarna' },
+  { hosts: ['stripe.com'], en: 'Stripe' },
+  { hosts: ['payoneer.com'], en: 'Payoneer' },
   // International: brokers and exchanges
   { hosts: ['interactivebrokers.com', 'interactivebrokers.co.uk', 'interactivebrokers.eu', 'interactivebrokers.ie', 'ibkr.com'], en: 'Interactive Brokers' },
-  { hosts: ['schwab.com'], en: 'Charles Schwab' },
+  { hosts: ['schwab.com', 'tdameritrade.com', 'thinkorswim.com'], en: 'Charles Schwab' },
   { hosts: ['fidelity.com', 'fidelity.co.uk'], en: 'Fidelity' },
   { hosts: ['vanguard.com', 'vanguardinvestor.co.uk'], en: 'Vanguard' },
   { hosts: ['etrade.com'], en: 'ETRADE' },
+  { hosts: ['firstrade.com'], en: 'Firstrade' },
   { hosts: ['robinhood.com'], en: 'Robinhood' },
   { hosts: ['webull.com'], en: 'Webull' },
   { hosts: ['ml.com', 'merrilledge.com'], en: 'Merrill' },
@@ -113,4 +136,6 @@ export const MONEY_SITES = Object.freeze([
   { hosts: ['coinbase.com'], en: 'Coinbase' },
   { hosts: ['kraken.com'], en: 'Kraken' },
   { hosts: ['binance.com'], en: 'Binance' },
+  { hosts: ['crypto.com'], en: 'Crypto.com' },
+  { hosts: ['gemini.com'], en: 'Gemini' },
 ].map((s) => Object.freeze({ ...s, hosts: Object.freeze(s.hosts) })));

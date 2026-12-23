@@ -65,6 +65,6 @@ Every login asks. To be asked once in 8 hours for each login:
 - **Mac:** send `/secret policy set default window:8h` in your chat.
 - **Server:** in `/etc/angelia-secrets/policy.yaml`, set `default: window:8h` under `approval_levels`, then run `angelia-secrets-admin reload-policy`.
 
-A new login page still asks, and a bank, a credit card or a broker asks each time.
+A new login page still asks. A bank, a credit card or a broker that the plugin knows asks each time too. It does not know every one: for another, give its vault entry the tag `bank`, or add the site to `money_hosts` in the policy file ([how](../README.md#banks-credit-cards-and-brokers)).
 
 More: [the server in detail](linux-guide.md), [the reference](../README.md).
