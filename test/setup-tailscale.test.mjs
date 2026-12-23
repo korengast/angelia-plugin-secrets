@@ -95,7 +95,7 @@ test('a phone test that a power cut ended is cleaned up by the next run, and not
   // The page is open, and the power goes: what is on the disk at that moment is all that the next run has.
   let cut;
   const s = scripted([['I wait', async (...a) => { cut = { note: readFileSync(note, 'utf8'), serve: structuredClone(ts.serve) }; return opens(ts, PHONE)(...a); }]]);
-  assert.equal(await provePhone({ ui: s.ui, run, bin, canSkip: false, note, clean }), true);
+  assert.equal(await provePhone({ ui: s.ui, run, bin, canSkip: false, note }), true);
   assert.ok(!existsSync(note));
   writeFileSync(note, cut.note);
   ts.serve = cut.serve;

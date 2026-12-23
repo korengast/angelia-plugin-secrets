@@ -632,6 +632,29 @@ export class DropServer {
             });
             return sendJson(res, 422, { ok: false, error: err.message }, nonce, { connection: 'close' });
           }
+          if (err?.badProof) {
+            // The sender has the path of the link and not its secret part, so he must not be able to end the drop or to
+            // slow its owner down: only the next wrong proof has to wait.
+            if (backoff.malformedBlocked) {
+              const retrySec = Math.max(1, Math.ceil(backoff.malformedRetryAfterMs / 1000));
+              return sendJson(
+                res,
+                429,
+                { ok: false, error: `too many invalid attempts; retry in ${retrySec}s`, retryAfterSeconds: retrySec },
+                nonce,
+                { 'retry-after': String(retrySec), connection: 'close' },
+              );
+            }
+            this.#dropStore.recordMalformed(drop);
+            this.#emitThrottledAudit('drop-submit:bad-proof', {
+              op: 'drop-submit',
+              caller: 'drop-web',
+              target: drop.target,
+              verdict: 'rejected',
+              detail: err.message,
+            });
+            return sendJson(res, 403, { ok: false, error: err.message }, nonce, { connection: 'close' });
+          }
           const failRes = this.#dropStore.recordFailure(drop);
           if (failRes.burned) {
             try {
@@ -651,7 +674,7 @@ export class DropServer {
             }
             return sendJson(res, 410, { ok: false, error: 'drop invalidated after repeated failed attempts' }, nonce, { connection: 'close' });
           }
-          this.#emitThrottledAudit('drop-submit:bad-proof', {
+          this.#emitThrottledAudit('drop-submit:bad-content', {
             op: 'drop-submit',
             caller: 'drop-web',
             target: drop.target,

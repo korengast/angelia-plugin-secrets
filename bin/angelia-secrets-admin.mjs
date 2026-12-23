@@ -5,6 +5,7 @@ import { ReadStream, WriteStream } from 'node:tty';
 import { pathToFileURL } from 'node:url';
 import { loadPolicy } from '../src/broker/policy.mjs';
 import { AuditLogger } from '../src/broker/security/audit.mjs';
+import { cloudflaredNote } from '../src/broker/drops.mjs';
 import { assertAbsoluteSafePath } from '../src/broker/security/fs-safe.mjs';
 import { createSyncAdapterFromPolicy, createVaultFromPolicy } from '../src/broker/storage/factory.mjs';
 import { zeroBuffer } from '../src/broker/storage/vault.mjs';
@@ -477,7 +478,7 @@ export async function runAdminCli(argv, opts = {}) {
         ...(flags.via !== undefined ? { transport: flags.via } : {}),
         ...(flags.ttl !== undefined ? { ttlSeconds: flags.ttl } : {}),
       }));
-      stdout(`Drop (${data.kind}, id=${data.id}, via=${data.transport}, expires=${new Date(data.expiresAt).toISOString()}):\n${data.url}\n`);
+      stdout(`Drop (${data.kind}, id=${data.id}, via=${data.transport}, expires=${new Date(data.expiresAt).toISOString()}):\n${data.url}${cloudflaredNote(data)}\n`);
       return 0;
     }
     if (sub === 'unlock') {
@@ -489,7 +490,7 @@ export async function runAdminCli(argv, opts = {}) {
         ...(flags.via !== undefined ? { transport: flags.via } : {}),
         ...(flags.ttl !== undefined ? { ttlSeconds: flags.ttl } : {}),
       }));
-      stdout(`Drop (${data.kind}, id=${data.id}, via=${data.transport}, expires=${new Date(data.expiresAt).toISOString()}):\n${data.url}\n`);
+      stdout(`Drop (${data.kind}, id=${data.id}, via=${data.transport}, expires=${new Date(data.expiresAt).toISOString()}):\n${data.url}${cloudflaredNote(data)}\n`);
       return 0;
     }
     if (sub === 'once') {
@@ -508,7 +509,7 @@ export async function runAdminCli(argv, opts = {}) {
           args: passthroughArgs,
         },
       }));
-      stdout(`Drop (${data.kind}, id=${data.id}, via=${data.transport}, expires=${new Date(data.expiresAt).toISOString()}):\n${data.url}\n`);
+      stdout(`Drop (${data.kind}, id=${data.id}, via=${data.transport}, expires=${new Date(data.expiresAt).toISOString()}):\n${data.url}${cloudflaredNote(data)}\n`);
       return 0;
     }
     throw new Error('usage: drop set <name> | drop unlock | drop once <action> | drop list | drop cancel <id|all>');

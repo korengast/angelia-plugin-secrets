@@ -579,19 +579,13 @@ profiles: {}
     });
     const parsed = parseDropUrl(replies[0].split('\n')[1]);
 
-    // 3 invalid HMAC proof submissions burn the drop (maxFailures: 3, failureBackoffMs: 0)
-    const wrongHmacBody = JSON.stringify({
-      clientPub: Buffer.concat([Buffer.from([0x04]), Buffer.alloc(64, 1)]).toString('base64url'),
-      salt: Buffer.alloc(32, 2).toString('base64url'),
-      iv: Buffer.alloc(12, 3).toString('base64url'),
-      ciphertext: Buffer.alloc(32, 4).toString('base64url'),
-      proof: Buffer.alloc(32, 5).toString('base64url'),
-    });
+    // 3 submissions with the right proof and changed content burn the drop (maxFailures: 3, failureBackoffMs: 0)
+    const wrongBody = JSON.stringify(await encryptDropSubmission({ ...parsed, target: 'WRONG_TARGET', secret: 'x' }));
     for (let attempt = 0; attempt < 3; attempt++) {
       const r = await fetch(`${parsed.baseUrl}/d/${parsed.dropId}/submit`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: wrongHmacBody,
+        body: wrongBody,
       });
       if (attempt === 2) assert.equal(r.status, 410);
       else assert.equal(r.status, 403);

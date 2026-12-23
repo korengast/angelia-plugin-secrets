@@ -314,6 +314,7 @@ profiles:
     await secret.run(dm('status'));
     assert.match(replies.at(-1), /Pinned-action secrets: not checked while the vault is locked/);
 
+    await new LocalAesVault(join(dir, 'vault.enc'), { kdf: { memory: 8192, passes: 1, parallelism: 1, tagLength: 32 } }).create('sealed-pass-t6');
     // Unlock through the drop (its reply carries the warning line too).
     await secret.run(dm('unlock via:localhost'));
     const unlockLines = replies.at(-1).split('\n');
@@ -578,6 +579,11 @@ vault:
         ownerId: 'whatsapp:owner1', kind: 'set', target: 'X1', form: 'card', transport: 'localhost',
       });
       assert.equal(badForm.status, 400);
+      const overCloudflare = await broker.handleAgentRequest('POST', '/owner/drop/create', {
+        ownerId: 'whatsapp:owner1', kind: 'set', target: 'X1', form: 'login', transport: 'cloudflared',
+      });
+      assert.equal(overCloudflare.status, 403);
+      assert.match(overCloudflare.json.error, /login form is not allowed over cloudflared.*via:tailscale/);
       const unlockForm = await broker.handleAgentRequest('POST', '/owner/drop/create', {
         ownerId: 'whatsapp:owner1', kind: 'unlock', form: 'login', transport: 'localhost',
       });

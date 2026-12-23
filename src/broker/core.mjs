@@ -18,6 +18,7 @@ import {
 import {
   DEFAULT_DROP_TTL_SECONDS,
   DropStore,
+  LOGIN_OVER_CLOUDFLARED,
   MAX_DROP_TTL_SECONDS,
   MIN_DROP_TTL_SECONDS,
   isValidDropForm,
@@ -2695,6 +2696,17 @@ export class BrokerCore {
           error: 'vault unlock is forbidden over cloudflared (H8); use via:tailscale, via:localhost, or terminal angelia-secrets-admin unlock',
         },
       };
+    }
+
+    if (dropForm === 'login' && effectiveTransport === 'cloudflared') {
+      this.#recordThrottledAudit('drop-create:login-cloudflared-denied', {
+        op: 'drop-create',
+        caller: callerId,
+        target: 'login-form',
+        verdict: 'denied',
+        detail: 'login form forbidden over cloudflared',
+      });
+      return { status: 403, json: { ok: false, error: LOGIN_OVER_CLOUDFLARED } };
     }
 
     let ttl;

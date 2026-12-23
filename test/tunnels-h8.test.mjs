@@ -451,6 +451,7 @@ profiles:
     await localSecretCmd.run(dmCtx('unlock via:cloudflared'));
     assert.match(localReplies[0], /cloudflared/i);
 
+    await new LocalAesVault(join(dir, 'local-vault.enc'), { kdf: FAST_KDF }).create('local-mode-sealed-pass');
     // /secret unlock via localhost unlocks sealed Mode A vault
     await localSecretCmd.run(dmCtx('unlock via:localhost'));
     assert.equal(localReplies.length, 2);
@@ -469,12 +470,15 @@ profiles:
     assert.equal(localReplies.length, 3);
     assert.match(localReplies[2], /https:\/\/h8-test\.trycloudflare\.com\/d\/[0-9a-f]{64}#k=/);
 
+    assert.match(localReplies[2], /goes over Cloudflare.*could change it to read the value.*via:tailscale/);
+
     await localSecretCmd.run(dmCtx('set VIA_TTY_DENIED via:tty'));
     assert.match(localReplies[3], /via:tty is not allowed/);
 
     await localSecretCmd.run(dmCtx('once echo-act via:localhost'));
     assert.equal(localReplies.length, 5);
     assert.match(localReplies[4], /http:\/\/127\.0\.0\.1:\d+\/d\/[0-9a-f]{64}#k=/);
+    assert.doesNotMatch(localReplies[4], /Cloudflare/);
 
     // Request route must stay strictly text-only (no drop URLs)
     const reqRoute = localRoutes.find((r) => r.method === 'POST' && r.path === '/plugins/secrets/request');

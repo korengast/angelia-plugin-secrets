@@ -287,7 +287,7 @@ test('static preview-safe GET/HEAD, HTML WebCrypto script parity, set/unlock/onc
     await dropServer.waitForIdle();
     assert.equal(dropServer.isListening, false);
 
-    // 4. Malformed pre-proof payloads return 400 and NEVER burn the drop, while 5 wrong HMAC proofs burn with 410 and log drop-burned.
+    // 4. Malformed pre-proof payloads return 400 and NEVER burn the drop, while 5 submissions with the right proof and changed content burn with 410 and log drop-burned.
     const dMalformed = dropStore.createDrop({ kind: 'set', target: 'NO_BURN_MALFORMED', transport: 'localhost', ttlSeconds: 300 });
     const tMalformed = await dropServer.openDropTransport(dMalformed, 'localhost');
     const parsedMalformed = parseDropUrl(tMalformed.url);
@@ -324,7 +324,7 @@ test('static preview-safe GET/HEAD, HTML WebCrypto script parity, set/unlock/onc
     const dBurn = dropStore.createDrop({ kind: 'set', target: 'BURN_TARGET', transport: 'localhost', ttlSeconds: 300 });
     const tBurn = await dropServer.openDropTransport(dBurn, 'localhost');
     const parsedBurn = parseDropUrl(tBurn.url);
-    const wrongHmacBody = makeWrongHmacBody();
+    const wrongContent = JSON.stringify(await encryptDropSubmission({ ...parsedBurn, target: 'WRONG_TARGET', secret: 'x' }));
     for (let attempt = 1; attempt <= 5; attempt++) {
       nowMs += 20_000;
       const failRes = await rawHttp({
@@ -332,7 +332,7 @@ test('static preview-safe GET/HEAD, HTML WebCrypto script parity, set/unlock/onc
         method: 'POST',
         path: `/d/${parsedBurn.dropId}/submit`,
         headers: { host: `127.0.0.1:${dropServer.port}`, 'content-type': 'application/json' },
-        body: wrongHmacBody,
+        body: wrongContent,
       });
       assert.equal(failRes.status, attempt < 5 ? 403 : 410);
     }
@@ -1066,7 +1066,7 @@ test('DropPage browser script WebCrypto DOM execution, 48 KiB payload cap alignm
     const backoffDrop = dropStore.createDrop({ kind: 'set', target: 'BACKOFF_EXACT', transport: 'localhost', ttlSeconds: 600 });
     const backoffOpen = await dropServer.openDropTransport(backoffDrop, 'localhost');
     const parsedBackoff = parseDropUrl(backoffOpen.url);
-    const wrongHmac = makeWrongHmacBody();
+    const wrongContent = JSON.stringify(await encryptDropSubmission({ ...parsedBackoff, target: 'WRONG_TARGET', secret: 'x' }));
     const expectedDelays = [1000, 2000, 4000, 8000];
     for (let attempt = 1; attempt <= 4; attempt++) {
       const failRes = await rawHttp({
@@ -1074,7 +1074,7 @@ test('DropPage browser script WebCrypto DOM execution, 48 KiB payload cap alignm
         method: 'POST',
         path: `/d/${parsedBackoff.dropId}/submit`,
         headers: { host: `127.0.0.1:${dropServer.port}`, 'content-type': 'application/json' },
-        body: wrongHmac,
+        body: wrongContent,
       });
       assert.equal(failRes.status, 403);
       const delayMs = expectedDelays[attempt - 1];
@@ -1084,7 +1084,7 @@ test('DropPage browser script WebCrypto DOM execution, 48 KiB payload cap alignm
         method: 'POST',
         path: `/d/${parsedBackoff.dropId}/submit`,
         headers: { host: `127.0.0.1:${dropServer.port}`, 'content-type': 'application/json' },
-        body: wrongHmac,
+        body: wrongContent,
       });
       assert.equal(tooEarly.status, 429);
       assert.equal(tooEarly.headers['retry-after'], '1');
@@ -1095,7 +1095,7 @@ test('DropPage browser script WebCrypto DOM execution, 48 KiB payload cap alignm
       method: 'POST',
       path: `/d/${parsedBackoff.dropId}/submit`,
       headers: { host: `127.0.0.1:${dropServer.port}`, 'content-type': 'application/json' },
-      body: wrongHmac,
+      body: wrongContent,
     });
     assert.equal(fifthBurn.status, 410);
     await dropServer.waitForIdle();
@@ -1103,7 +1103,8 @@ test('DropPage browser script WebCrypto DOM execution, 48 KiB payload cap alignm
     // 4. Burning multiple drops does NOT exhaust critical audit archive reserve.
     for (let b = 0; b < 6; b++) {
       const bd = dropStore.createDrop({ kind: 'set', target: `BURN_FLOOD_${b}`, transport: 'localhost', ttlSeconds: 300 });
-      await dropServer.openDropTransport(bd, 'localhost');
+      const bdOpen = await dropServer.openDropTransport(bd, 'localhost');
+      const bdBody = JSON.stringify(await encryptDropSubmission({ ...parseDropUrl(bdOpen.url), target: 'WRONG_TARGET', secret: 'x' }));
       for (let g = 0; g < 5; g++) {
         nowMs += 20_000;
         await rawHttp({
@@ -1111,11 +1112,32 @@ test('DropPage browser script WebCrypto DOM execution, 48 KiB payload cap alignm
           method: 'POST',
           path: `/d/${bd.dropId}/submit`,
           headers: { host: `127.0.0.1:${dropServer.port}`, 'content-type': 'application/json' },
-          body: wrongHmac,
+          body: bdBody,
         });
       }
     }
     assert.equal(audit.getArchiveStatus().archiveCount <= 2, true);
+
+    // Who has only the path of the link (a log, the tunnel provider) can neither end the drop nor make its owner wait.
+    for (const kind of ['set', 'unlock']) {
+      const seen = dropStore.createDrop({ kind, target: kind === 'set' ? 'PATH_SEEN' : 'vault', transport: 'localhost', ttlSeconds: 600 });
+      const seenOpen = await dropServer.openDropTransport(seen, 'localhost');
+      const parsedSeen = parseDropUrl(seenOpen.url);
+      const post = (body) => rawHttp({
+        port: dropServer.port, method: 'POST', path: `/d/${parsedSeen.dropId}/submit`,
+        headers: { host: `127.0.0.1:${dropServer.port}`, 'content-type': 'application/json' }, body,
+      });
+      for (let g = 0; g < 8; g++) {
+        nowMs += 20_000;
+        assert.equal((await post(makeWrongHmacBody())).status, 403);
+        assert.equal((await post(makeWrongHmacBody())).status, 429);
+      }
+      const own = await post(JSON.stringify(await encryptDropSubmission({ ...parsedSeen, secret: kind === 'set' ? 'the owner is not slowed down' : 'any' })));
+      if (kind === 'set') assert.equal(vault.getSecretBuffer('PATH_SEEN').toString('utf8'), 'the owner is not slowed down');
+      assert.ok(![410, 429].includes(own.status), String(own.status));
+      dropStore.cancel(seen.id);
+      await dropServer.waitForIdle();
+    }
 
     // Malformed submissions trigger 429 nextMalformedAt without blocking valid-HMAC submitter.
     const malDrop = dropStore.createDrop({ kind: 'set', target: 'MALFORMED_ISOLATION', transport: 'localhost', ttlSeconds: 300 });

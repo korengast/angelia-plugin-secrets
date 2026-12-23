@@ -15,6 +15,7 @@ import {
   readSync,
   realpathSync,
   renameSync,
+  rmSync,
   unlinkSync,
   writeSync,
 } from 'node:fs';
@@ -529,13 +530,7 @@ function removeLock(lockPath, id, staleMs) {
     } catch (err) {
       if (err?.code !== 'ENOENT') throw err;
     } finally {
-      for (let k = 0; k <= n; k++) {
-        try {
-          unlinkSync(claimPath(lockPath, id, k));
-        } catch (err) {
-          if (err?.code !== 'ENOENT') throw err;
-        }
-      }
+      for (let k = 0; k <= n; k++) rmSync(claimPath(lockPath, id, k), { force: true });
     }
     return true;
   }

@@ -16,7 +16,7 @@ function resolveOnPath(name) {
 }
 import { ApprovalEngine, TwoFactorStore } from '../broker/approvals.mjs';
 import { BrokerCore } from '../broker/core.mjs';
-import { validateGhHostname, validateTmuxTarget } from '../broker/drops.mjs';
+import { cloudflaredNote, validateGhHostname, validateTmuxTarget } from '../broker/drops.mjs';
 import { loadPolicy } from '../broker/policy.mjs';
 import { AuditLogger } from '../broker/security/audit.mjs';
 import { ensurePrivateDir, logMetadataOnly } from '../broker/security/fs-safe.mjs';
@@ -546,8 +546,10 @@ function registerImpl(api, testOverrides) {
       cloudflaredBin: resolveOnPath('cloudflared'),
       tailscaleDropPort: policy.transport?.tailscale_drop_port ?? 8443,
       tailscaleResetAll: policy.transport?.tailscale_reset_all ?? false,
+      serveNote: join(localStateDir, 'tailscale-serve.json'),
       onLog: (line) => api.log?.(line),
     });
+    void localTunnelManager.removeLeftover?.(); // of a daemon that crashed with an open drop
     localBroker = new BrokerCore({
       policy,
       policyPath: pluginCfg.policy_path,
@@ -1292,7 +1294,7 @@ function registerImpl(api, testOverrides) {
           }
           trackDropLink(res.json, ctx.key, ownerId);
           await ctx.reply(
-            `One-time ${isLoginForm ? 'login form' : 'drop'} to set "${secretTarget}" (via ${res.json.transport}, id: ${res.json.id}, expires ${new Date(res.json.expiresAt).toISOString()}):\n${res.json.url}\n${DROP_LINK_WARNING}`,
+            `One-time ${isLoginForm ? 'login form' : 'drop'} to set "${secretTarget}" (via ${res.json.transport}, id: ${res.json.id}, expires ${new Date(res.json.expiresAt).toISOString()}):\n${res.json.url}\n${DROP_LINK_WARNING}${cloudflaredNote(res.json)}`,
           );
           return;
         }
@@ -1456,7 +1458,7 @@ function registerImpl(api, testOverrides) {
 
           trackDropLink(res.json, ctx.key, ownerId);
           await ctx.reply(
-            `One-time drop for ${res.json.target} (via ${res.json.transport}, id: ${res.json.id}, expires ${new Date(res.json.expiresAt).toISOString()}):\n${res.json.url}\n${DROP_LINK_WARNING}`,
+            `One-time drop for ${res.json.target} (via ${res.json.transport}, id: ${res.json.id}, expires ${new Date(res.json.expiresAt).toISOString()}):\n${res.json.url}\n${DROP_LINK_WARNING}${cloudflaredNote(res.json)}`,
           );
           return;
         }

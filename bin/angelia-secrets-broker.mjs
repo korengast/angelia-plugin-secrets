@@ -98,6 +98,7 @@ const BROKER_FLAGS = {
   'no-distinct-runner-check': { type: 'boolean' },
   'allow-no-cgroup': { type: 'boolean' },
   'allow-empty-workspace-dirs': { type: 'boolean' },
+  'remove-serve': { type: 'boolean' },
 };
 
 // Whole decimal digits only ("123abc", "1e3", " 80" are refused), 0..65535 (0 = any free port).
@@ -131,6 +132,7 @@ export function parseBrokerArgs(argv, env = process.env) {
     noDistinctRunnerCheck: false,
     allowNoCgroup: false,
     allowEmptyWorkspaceDirs: false,
+    removeServe: false,
   };
   let parsed;
   try {
@@ -159,7 +161,19 @@ export function parseBrokerArgs(argv, env = process.env) {
   out.noDistinctRunnerCheck = v['no-distinct-runner-check'] === true;
   out.allowNoCgroup = v['allow-no-cgroup'] === true;
   out.allowEmptyWorkspaceDirs = v['allow-empty-workspace-dirs'] === true;
+  out.removeServe = v['remove-serve'] === true;
   return out;
+}
+
+const serveNotePath = (opts) => join(opts.stateDir, 'tailscale-serve.json');
+
+/**
+ * `--remove-serve`, run by systemd after the broker ended (ExecStopPost): a broker that crashed with an open drop must not
+ * leave `tailscale serve` on a port that another program can take. Only the broker's own entry goes.
+ */
+export async function removeServe(opts, env = process.env) {
+  const manager = new TunnelManager({ ...tunnelBinOptions(env), serveNote: serveNotePath(opts), cmdTimeoutMs: 5_000, onLog: (line) => process.stderr.write(`${line}\n`) });
+  await manager.removeLeftover();
 }
 
 export async function createBrokerFromOptions(opts, { env = process.env, pid = process.pid } = {}) {
@@ -298,6 +312,7 @@ export async function createBrokerFromOptions(opts, { env = process.env, pid = p
     ...tunnelBins,
     tailscaleDropPort: policy.transport?.tailscale_drop_port ?? 8443,
     tailscaleResetAll: policy.transport?.tailscale_reset_all ?? false,
+    serveNote: serveNotePath(opts),
     onLog: (line) => process.stderr.write(`${line}\n`),
   });
 
@@ -365,6 +380,10 @@ async function main() {
     throw new Error('the separate-user broker is Linux only; macOS runs Mode A (plugins.secrets.config.mode: "local")');
   }
   const opts = parseBrokerArgs(process.argv.slice(2));
+  if (opts.removeServe) {
+    await removeServe(opts);
+    return;
+  }
   const { broker, unlockManager, auth2faServer, tunnelManager, agentGid, listenFds } = await createBrokerFromOptions(opts);
   await tunnelManager.cleanupStaleTailscale().catch(() => {});
   const sockets = await broker.startSocketServers({

@@ -14,6 +14,11 @@ export const MAX_NOTES_LENGTH = 1024;
 export const MAX_LOGIN_USERNAME_LENGTH = 512;
 export const MAX_LOGIN_URL_LENGTH = 2048;
 export const MAX_LOGIN_OTP_LENGTH = 1024;
+/** Cloudflare ends the TLS of a quick tunnel and passes on the page that encrypts, so it could change that page. */
+export const LOGIN_OVER_CLOUDFLARED = 'a login form is not allowed over cloudflared, because Cloudflare could read what you type in it; use via:tailscale or via:localhost';
+const CLOUDFLARED_NOTE = 'Note: this link goes over Cloudflare. The page encrypts the value, but Cloudflare sends you that page and could change it to read the value. For a value that matters, use via:tailscale.';
+/** What to say under the link of a drop. */
+export const cloudflaredNote = (drop) => (drop?.transport === 'cloudflared' ? `\n${CLOUDFLARED_NOTE}` : '');
 export const DROP_FORMS = Object.freeze(['login']);
 export const DAEMON_HANDOFF_TTL_MS = 30_000;
 export const MAX_HANDOFF_WAIT_MS = 20_000;
@@ -251,7 +256,7 @@ export function decryptDropSubmission(drop, payload) {
   const transcript = buildDropProofTranscript(drop.dropId, clientPubBuf, saltBuf, ivBuf, ciphertextBuf);
   const expectedProof = createHmac('sha256', drop.submitTokenBuf).update(transcript).digest();
   if (expectedProof.length !== proofBuf.length || !timingSafeEqual(expectedProof, proofBuf)) {
-    throw new Error('invalid drop submission proof');
+    throw Object.assign(new Error('invalid drop submission proof'), { badProof: true });
   }
 
   let sharedSecret = null;
@@ -593,6 +598,11 @@ export class DropStore {
     }
     if (kind === 'unlock' && transport === 'cloudflared') {
       const err = new Error('vault unlock drops are forbidden over cloudflared (H8); use tailscale or localhost');
+      err.status = 403;
+      throw err;
+    }
+    if (form === 'login' && transport === 'cloudflared') {
+      const err = new Error(LOGIN_OVER_CLOUDFLARED);
       err.status = 403;
       throw err;
     }

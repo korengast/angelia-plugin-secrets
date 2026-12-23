@@ -161,16 +161,12 @@ export class UnlockManager {
       } else if (create && this.#allowCreate) {
         await this.#vault.create(passBuf);
       } else {
-        const err = new Error(
-          this.#vault?.readOnly === true
-            ? `read-only vault file does not exist (${this.#vault.path}); a read-only vault is never created`
-            : !this.#allowCreate
-              ? `vault file does not exist and auto-creation is disabled for synced vaults (${this.#vault.path}); run rebootstrap or restore remote vault`
-              : `vault file does not exist: ${this.#vault.path}. Nothing was created. Check vault.path in the policy, and that its disk is there`,
-        );
-        err.status = 409;
-        err.vaultMissing = true;
-        throw err;
+        const text = this.#vault?.readOnly === true
+          ? `read-only vault file does not exist (${this.#vault.path}); a read-only vault is never created`
+          : !this.#allowCreate
+            ? `vault file does not exist and auto-creation is disabled for synced vaults (${this.#vault.path}); run rebootstrap or restore remote vault`
+            : `vault file does not exist: ${this.#vault.path}. Nothing was created. Check vault.path in the policy, and that its disk is there`;
+        throw Object.assign(new Error(text), { status: 409, vaultMissing: true });
       }
       this.#notifiedLocked = false;
       this.#armRelockTimer();

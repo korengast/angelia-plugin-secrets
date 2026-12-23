@@ -2,11 +2,9 @@
 // `tailscale serve`, so the proof is a small page without any secret, over the same program and port.
 
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { TunnelManager } from '../broker/web/tunnels.mjs';
+import { TunnelManager, removeNotedServe } from '../broker/web/tunnels.mjs';
 import { Stopped } from './ask.mjs';
-import { writeFileWhole } from './journal.mjs';
 import { findProgram, lastLine } from './run.mjs';
 
 export const DROP_PORT = 8443; // tailscale_drop_port of the policy, when it is not set
@@ -58,29 +56,24 @@ export async function lookAtTailscale({ run, path, platform, port = DROP_PORT, l
 }
 
 /**
- * The phone test runs before the setup has a journal. A power cut in it would leave its entry in `tailscale serve`, so the
- * file `note` names that entry while the test runs. Only an entry with the same port and the same target is taken away.
+ * The phone test runs before the setup has a journal. A power cut in it would leave its entry in `tailscale serve`, so
+ * the file `note` names that entry while the test runs. The next run takes away exactly that entry.
  * @param {{ run: any, path: string, platform: string, linuxDirs?: string[], note: string }} o
  */
 export async function removeOldTest({ run, path, platform, linuxDirs = ['/usr/bin'], note }) {
-  if (!existsSync(note)) return;
   const mac = platform === 'darwin';
   const bin = findProgram('tailscale', mac ? path : '', mac ? MAC_DIRS : linuxDirs);
-  const { port, target } = parse(readFileSync(note, 'utf8')) ?? {};
-  if (bin && Number.isInteger(port) && typeof target === 'string') {
-    const left = async () => {
-      const serve = parse((await run(bin, ['serve', 'status', '--json'], { timeoutMs: 15_000 })).out);
-      // No answer: it can still be there, so the note stays for the next run.
-      if (!serve) return true;
-      return Object.entries(serve.Web ?? {}).some(([k, v]) => portOf(k) === port && Object.values(/** @type {any} */ (v)?.Handlers ?? {}).some((h) => h?.Proxy === target));
-    };
-    if (await left()) {
-      await run(bin, ['serve', `--https=${port}`, 'off'], { timeoutMs: 20_000 });
-      if (await left()) return;
-    }
-  }
-  rmSync(note, { force: true });
+  if (!bin) return;
+  // It is not in the way of the setup: the check of Tailscale names an entry that is still there.
+  await removeNotedServe(note, (args) => runOrThrow(run)(bin, args)).catch(() => {});
 }
+
+/** `run` in the form of execFile, for the code of the broker. */
+const runOrThrow = (run) => async (cmd, args, opts) => {
+  const r = await run(cmd, args, { env: opts?.env, timeoutMs: 20_000 });
+  if (r.code !== 0) throw new Error(lastLine(r));
+  return { stdout: r.out, stderr: r.err };
+};
 
 const isPhone = (peer) => /^(?:ios|android)$/i.test(peer?.OS ?? '');
 
@@ -102,10 +95,10 @@ const page = (title, text) => `<!doctype html><html lang="en"><meta charset="utf
 /**
  * Serves the test page until another device of the tailnet opened it. The page and its serve entry always go,
  * also on Ctrl-C; the owner's other entries stay (TunnelManager removes only this port).
- * @param {{ ui: any, run: any, bin: string, port?: number, canSkip: boolean, note?: string, clean?: () => Promise<void>, signal?: AbortSignal, send?: (text: string) => Promise<boolean> }} o
+ * @param {{ ui: any, run: any, bin: string, port?: number, canSkip: boolean, note?: string, signal?: AbortSignal, send?: (text: string) => Promise<boolean> }} o
  * @returns {Promise<boolean>} false: the owner skips Tailscale
  */
-export async function provePhone({ ui, run, bin, port = DROP_PORT, canSkip, note, clean = async () => {}, signal, send }) {
+export async function provePhone({ ui, run, bin, port = DROP_PORT, canSkip, note, signal, send }) {
   const path = `/setup-test/${randomBytes(12).toString('hex')}`;
   const visits = [];
   let seen = () => {};
@@ -126,17 +119,10 @@ export async function provePhone({ ui, run, bin, port = DROP_PORT, canSkip, note
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => resolve(undefined));
   });
-  const execFileFn = async (cmd, args, opts) => {
-    const r = await run(cmd, args, { env: opts?.env, timeoutMs: 20_000 });
-    if (r.code !== 0) throw new Error(lastLine(r));
-    return { stdout: r.out, stderr: r.err };
-  };
-  const tunnel = new TunnelManager({ tailscaleBin: bin, tailscaleDropPort: port, execFileFn: /** @type {any} */ (execFileFn), onLog: (l) => ui.say(l) });
+  const tunnel = new TunnelManager({ tailscaleBin: bin, tailscaleDropPort: port, serveNote: note, execFileFn: /** @type {any} */ (runOrThrow(run)), onLog: (l) => ui.say(l) });
   try {
     const address = server.address();
-    const local = typeof address === 'object' ? address?.port : 0;
-    if (note) writeFileWhole(note, `${JSON.stringify({ port, target: `http://127.0.0.1:${local}` })}\n`);
-    const { baseUrl } = await tunnel.acquire('tailscale', local);
+    const { baseUrl } = await tunnel.acquire('tailscale', typeof address === 'object' ? address?.port : 0);
     const url = `${baseUrl}${path}`;
     ui.say('On your phone: install the Tailscale app, sign in with the SAME account as here, and turn it on.');
     ui.say(`Then open this page on the phone (it holds no secret):\n\n  ${url}\n`);
@@ -170,7 +156,6 @@ export async function provePhone({ ui, run, bin, port = DROP_PORT, canSkip, note
     }
   } finally {
     await tunnel.stopAll();
-    await clean();
     server.closeAllConnections();
     server.close();
   }
@@ -191,8 +176,7 @@ export async function setUpTailscale({ ui, run, path, platform, signal, send, li
     signal?.throwIfAborted();
     const look = await lookAtTailscale({ run, path, platform, linuxDirs });
     if (look.problems.length === 0) {
-      return await provePhone({ ui, run, bin: look.bin, canSkip, note, signal, send,
-        clean: async () => { if (note) await removeOldTest({ run, path, platform, linuxDirs, note }); } }) ? 'tailscale' : local();
+      return await provePhone({ ui, run, bin: look.bin, canSkip, note, signal, send }) ? 'tailscale' : local();
     }
     for (const p of look.problems) ui.say(`- ${p}`);
     const typed = await ui.line(canSkip ? 'Press Enter to check again, or type skip to go on without the phone: ' : 'Press Enter to check again (Ctrl-C stops): ');

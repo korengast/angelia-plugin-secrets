@@ -439,8 +439,8 @@ test('an empty value never turns a protection off', () => {
   const load = (vault, more = '') => parseAndValidatePolicy(`version: 1\nvault:\n  backend: kdbx\n  path: /srv/v/vault.kdbx\n  unlock: sealed\n${vault}${more}`, { enforceOwnership: false });
   assert.equal(load('').vault.read_only, false);
   assert.equal(load('  read_only: true\n').vault.read_only, true);
-  assert.throws(() => load('  read_only:\n'), /read_only must be true or false/);
-  assert.throws(() => load('  require_2fa_for_new_set:\n'), /require_2fa_for_new_set must be true or false/);
+  assert.throws(() => load('  read_only:\n'), /read_only must be boolean: true or false/);
+  assert.throws(() => load('  require_2fa_for_new_set:\n'), /require_2fa_for_new_set must be boolean: true or false/);
   assert.equal(load('', 'approval_levels:\n  money: every\n').approval_levels.default.text, 'window:8h');
   for (const key of ['default', 'money']) assert.throws(() => load('', `approval_levels:\n  ${key}:\n`), new RegExp(`approval_levels\\.${key}`));
 });

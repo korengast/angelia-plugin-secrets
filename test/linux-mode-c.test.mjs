@@ -320,6 +320,7 @@ test('deploy/install-broker.sh validates args, dry-run, prefix install perms/gro
       assert.match(binds[0], /^BindPaths=-\/[^\s]+\/\.angelia$/);
       assert.match(renderedSvc, /^ProtectHome=tmpfs$/m);
       assert.match(renderedSvc, /^NotifyAccess=none$/m);
+      assert.ok(renderedSvc.includes(`\nExecStopPost=-${process.execPath} ${/^ExecStart=\S+ (\S+)$/m.exec(renderedSvc)?.[1]} --remove-serve\n`), 'the cleanup after a crash runs the same program');
     }
     if (parseSystemdAnalyzeAvailable()) {
       const sysdDir = join(prefix, 'etc', 'systemd', 'system');

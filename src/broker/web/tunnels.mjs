@@ -1,5 +1,7 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
+import { readFileSync, rmSync } from 'node:fs';
 import { promisify } from 'node:util';
+import { writeFileAtomicSafe } from '../security/fs-safe.mjs';
 import { wrapCloseInheritedFds } from '../security/python-path.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -54,6 +56,40 @@ function trackTunnelChild(child) {
   child.once?.('close', untrack);
   child.once?.('exit', untrack);
 }
+
+/**
+ * The entry that `note` names (port and target) goes from `tailscale serve`, when it is still exactly that one. A process
+ * that was killed cannot take its own entry away, and another program could get the freed port. Without a note nothing runs.
+ * @param {string} note @param {(args: string[]) => Promise<{ stdout?: any }>} exec runs tailscale; throws when it fails
+ */
+export async function removeNotedServe(note, exec) {
+  let text;
+  try {
+    text = readFileSync(note, 'utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') return;
+    throw err;
+  }
+  const { port, target } = parseJsonBestEffort(text) ?? {};
+  if (Number.isInteger(port) && typeof target === 'string') {
+    const isThere = async () => {
+      const status = parseJsonBestEffort((await exec(['serve', 'status', '--json']))?.stdout);
+      if (!isPlainObject(status)) throw new Error('tailscale does not say what it serves');
+      return Object.entries(status.Web ?? {}).some(([key, web]) => (splitHostPort(key).port ?? 443) === port
+        && Object.values(web?.Handlers ?? {}).some((h) => h?.Proxy === target));
+    };
+    if (await isThere()) {
+      await exec(['serve', `--https=${port}`, 'off']);
+      // The note stays for the next try.
+      if (await isThere()) throw new Error(`the entry for port ${port} is still there`);
+    }
+  }
+  rmSync(note, { force: true });
+}
+
+/** The managers with an open entry: a process that ends by an error still takes them away. */
+const serving = new Set();
+let serveHook = false;
 
 function isNonEmptyServeSection(val) {
   if (!val) return false;
@@ -118,6 +154,7 @@ export class TunnelManager {
   #spawnFn;
   #onLog;
   #onTransportDied;
+  #serveNote;
   #entries = new Map();
   #chains = new Map();
   #nextGeneration = 0;
@@ -133,6 +170,7 @@ export class TunnelManager {
     spawnFn = spawn,
     onLog = null,
     onTransportDied = null,
+    serveNote = null,
   } = {}) {
     this.#tailscaleBin = tailscaleBin;
     this.#cloudflaredBin = cloudflaredBin;
@@ -144,6 +182,7 @@ export class TunnelManager {
     this.#spawnFn = spawnFn;
     this.#onLog = onLog;
     this.#onTransportDied = onTransportDied;
+    this.#serveNote = serveNote; // a file that names the open entry of `tailscale serve`
   }
 
   get tailscaleDropPort() {
@@ -162,6 +201,37 @@ export class TunnelManager {
 
   setOnTransportDied(fn) {
     this.#onTransportDied = typeof fn === 'function' ? fn : null;
+  }
+
+  /** After a crash: takes away the entry of the run before, and no other one. */
+  async removeLeftover() {
+    if (!this.#serveNote) return;
+    try {
+      await this.#runSerialized('tailscale', () => removeNotedServe(this.#serveNote, (args) => this.#execTailscale(args)));
+    } catch (err) {
+      this.#onLog?.(`tailscale serve: the entry of an earlier run could not be removed: ${err?.message || String(err)}`);
+    }
+  }
+
+  /** At the end of the process, where nothing can wait: only an entry that is open now. */
+  removeAtExit() {
+    const entry = this.#entries.get('tailscale');
+    if (entry && this.#tailscaleBin) spawnSync(this.#tailscaleBin, ['serve', `--https=${entry.dropPort}`, 'off'], { env: sanitizedTunnelEnv(), stdio: 'ignore', timeout: 3_000 });
+  }
+
+  #noteServe(dropPort, localPort) {
+    if (this.#serveNote) {
+      try {
+        writeFileAtomicSafe(this.#serveNote, `${JSON.stringify({ port: dropPort, target: `http://127.0.0.1:${localPort}` })}\n`, { mode: 0o600, forbidGit: false });
+      } catch (err) {
+        this.#onLog?.(`tailscale serve: no note for a crash (${err?.message || String(err)})`);
+      }
+    }
+    if (this.#execFileFn !== execFileAsync) return;
+    serving.add(this);
+    if (serveHook) return;
+    serveHook = true;
+    process.once('exit', () => { for (const m of serving) m.removeAtExit(); });
   }
 
   async cleanupStaleTailscale() {
@@ -318,10 +388,16 @@ export class TunnelManager {
     return false;
   }
 
+  #noServe() {
+    if (this.#serveNote) rmSync(this.#serveNote, { force: true });
+    serving.delete(this);
+  }
+
   async #cleanupTailscaleServe(dropPort) {
     if (this.#tailscaleResetAll) {
       try {
         await this.#execTailscale(['serve', 'reset']);
+        this.#noServe();
       } catch (err) {
         this.#onLog?.(`tailscale serve reset warning: ${err?.message || String(err)}`);
       }
@@ -342,6 +418,7 @@ export class TunnelManager {
       } else {
         await this.#execTailscale(['serve', `--https=${dropPort}`, 'off']);
       }
+      this.#noServe();
     } catch (err) {
       this.#onLog?.(`tailscale serve cleanup warning (port ${dropPort}): ${err?.message || String(err)}`);
     }
@@ -379,6 +456,7 @@ export class TunnelManager {
     const dropPort = this.#tailscaleDropPort;
     await this.#cleanupTailscaleServe(dropPort);
 
+    this.#noteServe(dropPort, localPort);
     let serveOut = '';
     try {
       const res = await this.#execTailscale([

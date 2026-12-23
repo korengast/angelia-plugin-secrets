@@ -560,7 +560,7 @@ export function parseAndValidatePolicy(rawText, opts = {}) {
   // An empty value ("read_only:") is null. It must not turn a protection off, so only a key that is not there means false.
   const { read_only: readOnly = false, require_2fa_for_new_set: require2faForNewSet = false } = doc.vault;
   if (typeof readOnly !== 'boolean') {
-    throw new Error('policy.vault.read_only must be true or false (it is empty, or something else)');
+    throw new Error('policy.vault.read_only must be boolean: true or false, not empty');
   }
   if (readOnly && doc.vault.backend !== 'kdbx') {
     throw new Error('policy.vault.read_only is only supported when policy.vault.backend is "kdbx"');
@@ -569,7 +569,7 @@ export function parseAndValidatePolicy(rawText, opts = {}) {
     throw new Error('policy.vault.read_only requires vault.sync.kind: "none" (a sync pull or push writes the vault file)');
   }
   if (typeof require2faForNewSet !== 'boolean') {
-    throw new Error('policy.vault.require_2fa_for_new_set must be true or false (it is empty, or something else)');
+    throw new Error('policy.vault.require_2fa_for_new_set must be boolean: true or false, not empty');
   }
 
   let sync = { kind: 'none', auto_sync_on_write: false };

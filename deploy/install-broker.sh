@@ -848,6 +848,8 @@ for line in read_src('angelia-secrets.service').splitlines(True):
         svc_lines.append(f'Environment=ANGELIA_SECRETS_STATE_DIR={state_dir}\n')
     elif line.startswith('ExecStart='):
         svc_lines.append(f'ExecStart={node_bin} {install_dir}/bin/angelia-secrets-broker.mjs\n')
+    elif line.startswith('ExecStopPost='):
+        svc_lines.append(f'ExecStopPost=-{node_bin} {install_dir}/bin/angelia-secrets-broker.mjs --remove-serve\n')
     elif line.startswith('ReadOnlyPaths='):
         svc_lines.append(f'ReadOnlyPaths={install_dir} {etc_dir}\n')
     elif line.startswith('BindPaths='):
