@@ -37,6 +37,7 @@ const EN = {
   'set-create': (x, from) => `Request to make a new secret ${x} (from ${from})`,
   someEntry: 'a vault entry',
   args: 'Arguments',
+  agentArgs: 'Arguments (text from the agent)',
   entry: 'Entry',
   pick: (n) => `${n} entries fit. Which one?`,
   inGroup: (g) => ` in ${g}`,
@@ -80,6 +81,7 @@ const HE = {
   'set-create': (x, from) => `בקשה ליצור סוד חדש ${x} (מאת ${from})`,
   someEntry: 'רשומה מהכספת',
   args: 'ארגומנטים',
+  agentArgs: 'ארגומנטים (טקסט מהסוכן)',
   entry: 'רשומה',
   pick: (n) => `${n} רשומות מתאימות. איזו מהן?`,
   inGroup: (g) => ` בקבוצה ${g}`,
@@ -154,7 +156,6 @@ function render(lang, r) {
   const v = r.view ?? {};
   const head = headline(t, r);
   const lines = [`${he ? RTL : ''}🔐 ${head}`];
-  if (v.args?.length) lines.push(`${t.args}: ${v.args.map((a) => `[${a.n}]=${iso(JSON.stringify(a.text))}`).join(' ')}`);
   const entries = v.entries ?? [];
   const entryText = (e) => `${iso(e.title)}${e.user ? ` (${iso(e.user)})` : ''}${e.site ? `, ${iso(e.site)}` : ''}${e.group ? t.inGroup(iso(e.group)) : ''}`;
   if (entries.length === 1) lines.push(`${t.entry}: ${entryText(entries[0])}`);
@@ -187,6 +188,8 @@ function render(lang, r) {
     end.swipe = `${r.choices ? t.swipePick(time) : t.swipe(time)}\n${t.backup(approve)}`;
   }
   if (r.required.includes('owner-turn') && !r.satisfied.includes('owner-turn')) lines.push(t.ownerTurn);
+  // Below every line of ours, so the text of an agent cannot stand in for one of them.
+  if (v.args?.length) lines.push(`${r.kind === 'action' ? t.agentArgs : t.args}: ${v.args.map((a) => `[${a.n}]=${iso(JSON.stringify(a.text))}`).join(' ')}`);
   return { body: lines.join('\n'), ...end, subject: head };
 }
 

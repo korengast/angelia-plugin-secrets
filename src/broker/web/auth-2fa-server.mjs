@@ -55,20 +55,9 @@ function sendHtml(res, status, html, nonce) {
   sendHtmlBody(res, status, baseHeaders(nonce), html);
 }
 
-function render2faHtml(view, nonce, effectiveRpId = '') {
+function render2faHtml(view, nonce, effectiveRpId = '', lang = 'en') {
   const passkeysJson = safeInlineJson(view.factors.passkeys.map((p) => p.credentialId));
-  let summaryTitle;
-  if (view.kind === 'delete') {
-    summaryTitle = `Approve Secret Deletion: ${view.target}`;
-  } else if (view.kind === 'set-overwrite') {
-    summaryTitle = `Approve Secret Overwrite: ${view.target}`;
-  } else if (view.kind === 'set-create') {
-    summaryTitle = `Approve New Secret: ${view.target}`;
-  } else if (view.kind === 'once-drop') {
-    summaryTitle = `Approve One-Time Action Drop: ${view.action}`;
-  } else {
-    summaryTitle = `Approve Action: ${view.action}`;
-  }
+  const request = view.message[lang].split('\n').map((line) => `<p dir="auto">${escapeHtml(line)}</p>`).join('\n  ');
   const expiresIso = new Date(view.expiresAt).toISOString();
 
   return `<!doctype html>
@@ -83,6 +72,7 @@ body{font-family:system-ui,-apple-system,sans-serif;max-width:520px;margin:2rem 
 dt{color:#9aa;font-size:.85rem;margin-top:.6rem}
 dd{margin:.15rem 0 0;font-family:ui-monospace,monospace;word-break:break-all}
 dd code{white-space:pre-wrap;word-break:break-word}
+.request p{margin:.35rem 0;word-break:break-word}
 .row{display:flex;gap:.5rem;margin-top:1rem;flex-wrap:wrap}
 input,button{font-size:1rem;padding:.55rem .8rem;border-radius:6px;border:1px solid #444;background:#222;color:#fff}
 button{cursor:pointer;background:#2563eb;border-color:#2563eb}
@@ -92,8 +82,12 @@ button.deny{background:#7f1d1d;border-color:#991b1b}
 </head>
 <body>
 <div class="card">
-  <h2>${escapeHtml(summaryTitle)}</h2>
+  <h2>Approve this request?</h2>
+  <div class="request">
+  ${request}
+  </div>
   <dl>
+    <dt>Action</dt><dd>${escapeHtml(view.action ?? view.kind)}</dd>
     <dt>Profile</dt><dd>${escapeHtml(view.profile)}</dd>
     <dt>Arguments</dt><dd><code>${escapeHtml(view.argsDisplay)}</code> (hash ${escapeHtml(view.argHashPrefix)})</dd>
     <dt>Required Gates</dt><dd>${escapeHtml(view.required.join(', '))}</dd>
@@ -505,7 +499,7 @@ export class Auth2faServer {
       if (!view) {
         return sendHtml(res, 404, '<!doctype html><html><body>Challenge not found or expired.</body></html>', nonce);
       }
-      return sendHtml(res, 200, render2faHtml(view, nonce, this.effectiveRpId), nonce);
+      return sendHtml(res, 200, render2faHtml(view, nonce, this.effectiveRpId, /^he\b/i.test(String(req.headers['accept-language'] ?? '')) ? 'he' : 'en'), nonce);
     }
 
     const getEnrollMatch = /^\/2fa\/enroll\/([0-9a-f]{64})$/.exec(url.pathname);

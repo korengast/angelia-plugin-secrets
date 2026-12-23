@@ -1383,6 +1383,8 @@ export class ApprovalEngine {
       argHashPrefix: entry.argHash.slice(0, 12),
       argSummary: entry.argSummary,
       argsDisplay: entry.argsDisplay,
+      // The same words as in the message, so two open pages cannot be mixed up.
+      message: Object.fromEntries(Object.entries(this.#textsOf(entry, null)).map(([lang, x]) => [lang, x.body])),
       required: [...entry.required],
       satisfied: Array.from(entry.satisfied),
       webauthnChallenge: entry.webauthnChallenge,
@@ -1399,22 +1401,9 @@ export class ApprovalEngine {
   noticeFor(approvalId, { base2faUrl } = {}) {
     const entry = this.#pending.get(approvalId);
     if (!entry) throw new Error(`unknown approval id: ${approvalId}`);
-    const texts = renderApproval({
-      kind: entry.kind,
-      profile: entry.profile,
-      action: entry.action,
-      target: entry.target,
-      chatKey: entry.chatKey,
-      required: entry.required,
-      satisfied: [...entry.satisfied],
-      code: entry.required.includes('ask') ? entry.code : null,
-      choices: entry.choices,
-      verifyUrl: entry.verifyToken
-        ? base2faUrl ? `${base2faUrl.replace(/\/$/, '')}/2fa/${entry.verifyToken}` : `2fa-token:${entry.verifyToken}`
-        : null,
-      ttlMs: entry.expiresAt - entry.createdAt,
-      view: entry.view,
-    });
+    const texts = this.#textsOf(entry, entry.verifyToken
+      ? base2faUrl ? `${base2faUrl.replace(/\/$/, '')}/2fa/${entry.verifyToken}` : `2fa-token:${entry.verifyToken}`
+      : null);
     return {
       text: [texts.en.body, texts.en.code].filter(Boolean).join('\n'),
       reply: {
@@ -1425,6 +1414,23 @@ export class ApprovalEngine {
         texts,
       },
     };
+  }
+
+  #textsOf(entry, verifyUrl) {
+    return renderApproval({
+      kind: entry.kind,
+      profile: entry.profile,
+      action: entry.action,
+      target: entry.target,
+      chatKey: entry.chatKey,
+      required: entry.required,
+      satisfied: [...entry.satisfied],
+      code: entry.required.includes('ask') ? entry.code : null,
+      choices: entry.choices,
+      verifyUrl,
+      ttlMs: entry.expiresAt - entry.createdAt,
+      view: entry.view,
+    });
   }
 
   renderNotice(approvalId, opts = {}) {

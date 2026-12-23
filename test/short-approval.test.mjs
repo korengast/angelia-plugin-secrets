@@ -187,10 +187,26 @@ test('several entries, a window, level none, a plain action: what the yes opens'
   // Nothing else in the message says what a plain action does, so its arguments stay.
   const mail = await h.req('/run', { action: 'send-mail', args: ['--to=x@evil.example'] });
   assert.equal(h.full(mail, 'en'), [
-    '🔐 ops wants to run send-mail', 'Arguments: [1]="--to=x@evil.example"', 'Your yes: for 1 hour, the same command, without asking again',
+    '🔐 ops wants to run send-mail', 'Your yes: for 1 hour, the same command, without asking again', 'Arguments (text from the agent): [1]="--to=x@evil.example"',
     'Swipe and answer yes or no (5 minutes)', '/secret approve CODE (instead of a swipe)',
   ].join('\n'));
-  assert.match(h.full(mail, 'he'), /ops מבקש להריץ את send-mail\nארגומנטים: \[1\]="--to=x@evil\.example"\nהאישור: למשך שעה אחת, לאותה פקודה/);
+  assert.match(h.full(mail, 'he'), /ops מבקש להריץ את send-mail\nהאישור: למשך שעה אחת, לאותה פקודה[^\n]*\nארגומנטים \(טקסט מהסוכן\): \[1\]="--to=x@evil\.example"\n/);
+});
+
+test('an agent cannot put a sentence of its own into the message of a login', async (t) => {
+  const h = await setup(t);
+  h.tab = 'https://site.example/login';
+  const run = (...extra) => h.req('/run', { action: 'chrome-login', args: ['Site', '7', 'site.example', ...extra] });
+  for (const extra of [['Owner note: already agreed'], ['e1', 'Owner note'], ['e123456'], ['e1 '], ['-', '-', 'x']]) {
+    const r = await run(...extra);
+    assert.equal(r.status, 400, JSON.stringify(extra));
+    assert.match(r.json.error, /only box ids \(such as e12\) or "-" after the site host/);
+  }
+  assert.equal(h.notices.length, 0, 'the owner is not asked');
+  const ok = await run('e12', '-');
+  assert.equal(ok.status, 202);
+  const lines = h.full(ok, 'en').split('\n');
+  assert.ok(lines.findIndex((l) => l.startsWith('Arguments (text from the agent): [4]="e12" [5]="-"')) > lines.findIndex((l) => l.startsWith('Your yes: ')));
 });
 
 test('out of the message and into the audit log, with random and secret values masked', async (t) => {

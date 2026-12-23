@@ -69,6 +69,8 @@ const VAULT_LOCKED_ERROR = 'the vault is locked, send /secret unlock';
 const SCRIPT_CHANGED_ERROR = 'the script changed, send /restart (if it stays, the owner must check its pin in the policy)';
 // Fields that only say where a value may go, not a value to use.
 const ENTRY_ROUTING_FIELDS = new Set(['URL', 'AngeliaHosts', ENTRY_ALIASES_FIELD, ENTRY_PAGE_FIELD, 'TimeOtp-Length', 'TimeOtp-Period', 'TimeOtp-Algorithm']);
+// The id of a box in a snapshot of the page, or "-" to leave that box out (chrome_login.py).
+const BOX_REF_RE = /^(?:e[0-9]{1,5}|-)$/;
 const ENTRY_UNUSABLE_ERROR = 'vault entry not found or not usable for this action';
 // Shorter than the plugin's request time limit minus its longest wait for a run.
 const TAB_READ_TIMEOUT_MS = 4_000;
@@ -3655,6 +3657,13 @@ export class BrokerCore {
     }
     const entryArg = actionSpec.entry_arg ?? null;
     const hostArg = actionSpec.host_arg ?? null;
+    // After the host, a login on a tab takes only the ids of boxes: any other text would only reach the owner's message.
+    if ((actionSpec.tab_arg ?? null) !== null && cleanArgs.some((a, i) => i > hostArg && !this.#shownArgPositions(actionSpec).includes(i) && !BOX_REF_RE.test(a))) {
+      this.#recordThrottledAudit('action-run:denied', {
+        op: 'action-run', caller: 'agent', profile, target: actionName, verdict: 'denied', detail: 'an argument after the host is not a box id',
+      });
+      return { status: 400, json: { ok: false, error: `action "${actionName}" takes only box ids (such as e12) or "-" after the site host` } };
+    }
     if (actionSpec.builtin) {
       // Before the vault lookup and the ask: these say nothing about entries.
       if (!this.#loginSocket || !existsSync(this.#loginSocket)) return { status: 503, json: { ok: false, error: NO_LOGIN_SERVICE_ERROR } };
