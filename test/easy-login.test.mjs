@@ -19,7 +19,8 @@ import { parseYamlLite } from '../src/broker/yaml-lite.mjs';
 import { hostFromUrl } from '../src/cli/secrets-cli.mjs';
 import { assertLocalModeAllowed, checkSecretsConfig } from '../src/plugin/checks.mjs';
 import { registerWithTestOverridesForTests } from '../src/plugin/index.mjs';
-import { autoUnlockFromKeychain, passwordCandidates, runSecurity } from '../src/plugin/keychain-unlock.mjs';
+import { autoUnlockFromKeychain } from '../src/plugin/keychain-unlock.mjs';
+import { passwordCandidates, runSecurity } from '../src/shared/keychain.mjs';
 import { buildChromeLogin, setupEasyLogin as realSetup } from '../scripts/setup-easy-login.mjs';
 import { makeTempDir, sha256Hex } from './helpers/index.mjs';
 

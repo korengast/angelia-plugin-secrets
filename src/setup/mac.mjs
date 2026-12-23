@@ -9,10 +9,10 @@ import { isChromeLoginText } from '../broker/login-script.mjs';
 import { parseAndValidatePolicy } from '../broker/policy.mjs';
 import { parseYamlLite } from '../broker/yaml-lite.mjs';
 import { checkSecretsConfig } from '../plugin/checks.mjs';
-import { passwordCandidates } from '../plugin/keychain-unlock.mjs';
+import { KEYCHAIN_SERVICE, chatItem, createKeychain, isPlainText, sameItem } from '../shared/keychain.mjs';
 import { MIN_ANGELIA, MIN_NODE, PLUGIN_ID, angeliaCli, isAlive, packageOf, readStatus, waitForPlugin } from './angelia.mjs';
 import { linesOf } from './accept-lines.mjs';
-import { NotReady, acceptOnUndo, askChat, askNewPassword, askOldPassword, askProfiles, draggedPath, finishOldRun, isPlainText, runSteps, sayHowToAnswer, undoLast } from './common.mjs';
+import { NotReady, acceptOnUndo, askChat, askNewPassword, askOldPassword, askProfiles, draggedPath, finishOldRun, runSteps, sayHowToAnswer, undoLast } from './common.mjs';
 import { Stopped } from './ask.mjs';
 import { BROKER_REFS, buildChromeLogin } from './chrome-login.mjs';
 import { Journal, sha256, undo } from './journal.mjs';
@@ -20,11 +20,10 @@ import { oldVaultNote } from './old-vault.mjs';
 import { COMMAND_ITEMS, PACKAGE_ROOT, copyItems, itemsHash, payloadItems } from './payload.mjs';
 import { openOnMac } from './people.mjs';
 import { macPolicy } from './policies.mjs';
-import { findProgram, lastLine, versionAtLeast } from './run.mjs';
+import { findProgram, versionAtLeast } from './run.mjs';
 import { editTable, loadAngelia, tableFacts } from './table-tool.mjs';
 import { removeOldTest, setUpTailscale } from './tailscale.mjs';
 
-const KEYCHAIN_SERVICE = 'angelia-secrets';
 /** HOME: the tool finds the login Keychain through it. */
 const clean = (home) => ({ PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: home });
 const sh = (s) => `'${s.replaceAll("'", "'\\''")}'`;
@@ -69,6 +68,14 @@ export async function setUpMac(o) {
   const table = env.ANGELIA_CONFIG || status.config || join(stateDir, 'workspace', 'routing.yaml');
   const cli = angeliaCli((args, opts) => run(program, args, { env: { ...env, ANGELIA_CONFIG: table }, ...opts }));
   const angelia = await loadAngelia(pkg.root);
+  const keychain = createKeychain({
+    timeoutMs: 30_000,
+    // Its own output is not passed on: it could repeat the line with the password.
+    run: async (args, { input, timeoutMs }) => {
+      const r = await run(security, args, { ...(input ? { input } : {}), env: clean(home), timeoutMs });
+      return { code: r.code, stdout: Buffer.from(r.out), timedOut: false };
+    },
+  });
   const did = (journal, name) => journal.data.ops.some((x) => x.op === name);
   const accepting = acceptOnUndo({
     ui, cli, table,
@@ -77,8 +84,12 @@ export async function setUpMac(o) {
       return op ? linesOf(op.changes.map(reversed), angelia.loadConfigText(op.undone ? readFileSync(op.path, 'utf8') : op.before, op.path)) : () => false;
     },
   });
-  const undoRun = (j) => undo(j, {
-    handlers: { vault: undoVault, keychain: (op, ctx) => undoKeychain(op, ctx, { run, security, home }), table: (op) => undoTable(op, angelia) },
+  const undoRun = async (j) => {
+    await addChatItems(j, { keychain, policy: at.policy });
+    return undoAll(j);
+  };
+  const undoAll = (j) => undo(j, {
+    handlers: { vault: undoVault, keychain: (op, ctx) => undoKeychain(op, ctx, keychain), table: (op) => undoTable(op, angelia) },
     settle: accepting.settle,
     // Angelia's rules name what is in its folder, so they are written when the setup's own folder is gone.
     after: async (journal) => {
@@ -119,9 +130,9 @@ export async function setUpMac(o) {
   const vault = await askVault({ ui, at, home, o, workspace: join(stateDir, 'workspace') });
   try {
     const autoOpen = await ui.yes('Open the vault by itself after a restart? Then every program of your Mac user can read the password, and with it the whole vault, without asking you. That includes the shell commands of your agents, also in a sandbox. With "no", you type it in a form after each restart.', false);
-    const keychain = autoOpen ? { service: KEYCHAIN_SERVICE, account: `vault-${now().getTime().toString(36)}` } : null;
+    const item = autoOpen ? { service: KEYCHAIN_SERVICE, account: `vault-${now().getTime().toString(36)}` } : null;
     const policy = macPolicy({
-      owners: chat.owners, vaultPath: vault.path, readOnly: vault.kind === 'existing', keychain, script: at.script, scriptSha: sha256(script),
+      owners: chat.owners, vaultPath: vault.path, readOnly: vault.kind === 'existing', keychain: item, script: at.script, scriptSha: sha256(script),
       drop, workspace: join(stateDir, 'workspace'), profiles,
     });
     const config = { mode: 'local', policy_path: at.policy, approval_chat: chat.chat, owners: chat.owners };
@@ -141,7 +152,7 @@ export async function setUpMac(o) {
       ui, journal, signal, undoRun,
       steps: [
         ...(vault.kind === 'new' ? [/** @type {[string, () => any]} */ (['a new vault', () => makeVault(journal, at, vault.password, o.kdf)])] : []),
-        ...(keychain ? [/** @type {[string, () => any]} */ (['the password in your Keychain', () => saveInKeychain({ journal, run, security, home, keychain, password: vault.password })])] : []),
+        ...(item ? [/** @type {[string, () => any]} */ (['the password in your Keychain', () => saveInKeychain({ journal, keychain, item, password: vault.password })])] : []),
         ['the plugin', () => installPlugin({ journal, at, cli })],
         ['the command for your agents', () => installCommand({ journal, at, node: status.nodePath ?? node.path })],
         ['the login script and the rules', () => {
@@ -277,34 +288,46 @@ function undoVault(op) {
 
 // ---- the Keychain ----
 
-/** Through stdin (`security -i`), as hex: the password is never an argument, and needs no quoting. */
-async function saveInKeychain({ journal, run, security, home, keychain, password }) {
-  const found = await run(security, ['find-generic-password', '-s', keychain.service, '-a', keychain.account], { env: clean(home) });
-  if (found.code !== 44) throw new Error(found.code === 0 ? 'the Keychain has an item with this name already; run the setup again' : `the Keychain does not answer: ${lastLine(found)}`);
-  journal.add({ op: 'keychain', ...keychain });
-  const line = Buffer.concat([
-    Buffer.from(`add-generic-password -s ${keychain.service} -a ${keychain.account} -T /usr/bin/security -X `), Buffer.from(password.toString('hex')), Buffer.from('\n'),
-  ]);
-  try {
-    // Its own output is not passed on: it could repeat the line.
-    const r = await run(security, ['-i'], { input: line, env: clean(home) });
-    if (r.code !== 0) throw new Error(`the Keychain did not take the password (code ${r.code})`);
-  } finally {
-    line.fill(0);
-  }
-  // `security -i` can answer 0 for a line that failed, so read it back, as the plugin does at each start.
-  const back = await run(security, ['find-generic-password', '-s', keychain.service, '-a', keychain.account, '-w'], { env: clean(home), timeoutMs: 30_000 });
-  const read = back.code === 0 ? passwordCandidates(Buffer.from(back.out)) : [];
-  const same = read.some((c) => c.equals(password));
-  for (const c of read) c.fill(0);
-  if (!same) throw new Error('the Keychain did not give the password back');
+async function saveInKeychain({ journal, keychain, item, password }) {
+  const found = await keychain.has(item);
+  if (found.state !== 'missing') throw new Error(found.state === 'found' ? 'the Keychain has an item with this name already; run the setup again' : found.text);
+  journal.add({ op: 'keychain', ...item });
+  const r = await keychain.store(item, password);
+  if (!r.ok) throw new Error(r.text);
 }
 
-async function undoKeychain(op, { journal }, { run, security, home }) {
+/**
+ * /secret auto-unlock can have stored the password after the setup, in an item that the journal does not know. It goes
+ * back like the setup's own item. An item with a name of the owner's own is not touched.
+ */
+async function addChatItems(journal, { keychain, policy }) {
+  if (journal.data.what !== 'setup') return;
+  /** @type {any} */
+  let vault;
+  try {
+    vault = parseYamlLite(readFileSync(policy, 'utf8'))?.vault;
+  } catch {
+    return; // no policy: the setup did not come that far, or an earlier try took it back
+  }
+  if (typeof vault?.path !== 'string') return;
+  const named = { service: vault.keychain_service, account: vault.keychain_account };
+  const items = named.service === KEYCHAIN_SERVICE && typeof named.account === 'string' ? [named] : [];
+  const own = chatItem(vault.path);
+  if (!sameItem(own, named) && (await keychain.has(own)).state === 'found') items.push(own);
+  for (const item of items) {
+    if (!journal.data.ops.some((x) => x.op === 'keychain' && sameItem(x, item))) journal.add({ op: 'keychain', ...item });
+  }
+}
+
+async function undoKeychain(op, { journal }, keychain) {
   const vault = journal.data.ops.find((x) => x.op === 'vault');
-  if (vault && !isUntouched(vault)) return `The password of the vault stays in your Keychain, as the item "${op.service}" (account ${op.account})`;
-  const r = await run(security, ['delete-generic-password', '-s', op.service, '-a', op.account], { env: clean(home) });
-  if (r.code !== 0 && r.code !== 44) throw new Error(`the Keychain item "${op.service}" could not be removed; remove it in the app Keychain Access`);
+  if (vault && !isUntouched(vault)) {
+    // The owner can have turned it off since (/secret auto-unlock off).
+    if ((await keychain.has(op)).state === 'missing') return null;
+    return `The password of the vault stays in your Keychain, as the item "${op.service}" (account ${op.account})`;
+  }
+  const r = await keychain.remove(op);
+  if (!r.gone) throw new Error(`the Keychain item "${op.service}" (account ${op.account}) could not be removed: ${r.text}. Remove it in the app Keychain Access`);
   return null;
 }
 

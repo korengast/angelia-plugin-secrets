@@ -1,5 +1,6 @@
 // The parts of the setup that both systems share: questions, an unfinished run, and the undo.
 
+import { isPlainText } from '../shared/keychain.mjs';
 import { Stopped } from './ask.mjs';
 import { isPluginCode } from './accept-lines.mjs';
 import { isAlive } from './angelia.mjs';
@@ -76,12 +77,6 @@ export async function askNewPassword(ui) {
     first.fill(0);
     ui.say('The two are not the same.');
   }
-}
-
-/** UTF-8 without control characters. */
-export function isPlainText(bytes) {
-  const s = bytes.toString('utf8');
-  return Buffer.from(s, 'utf8').equals(bytes) && !/\p{Cc}/u.test(s);
 }
 
 /** Three tries. `open(password)` throws `{ invalidPassphrase: true }` for a wrong one. */
