@@ -300,6 +300,7 @@ export class Auth2faServer {
   #origin;
   #onSecurityAlert;
   #onApproved;
+  #guard = null;
   #auditBuckets = new Map();
   #globalAuditTimestamps = [];
   #server = null;
@@ -333,6 +334,11 @@ export class Auth2faServer {
 
   setOnApproved(fn) {
     this.#onApproved = typeof fn === 'function' ? fn : null;
+  }
+
+  /** `fn` gives why no answer may count now (the port is open to the internet), or null. Asked before each one. */
+  setGuard(fn) {
+    this.#guard = typeof fn === 'function' ? fn : null;
   }
 
   #recordThrottled2faAudit(bucketKey, entry) {
@@ -495,6 +501,11 @@ export class Auth2faServer {
       }
     }
 
+    // Tailscale sets this on a request from the internet, and removes one that the client sent.
+    if (req.headers['tailscale-funnel-request'] !== undefined) {
+      return sendJson(res, 403, { error: 'ask-2fa is forbidden over Tailscale Funnel; turn Funnel off for this port' }, nonce);
+    }
+
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     if (req.method === 'GET' && url.pathname === '/healthz') {
       return sendJson(res, 200, { ok: true }, nonce);
@@ -528,6 +539,8 @@ export class Auth2faServer {
         return sendJson(res, 501, { error: '2FA store unavailable' }, nonce);
       }
       const body = await readJsonBody(req, VERIFY_BODY_OPTS);
+      const closed = this.#twoFactorStore.getPasskeyEnrollmentView(postEnrollMatch[1]) ? await this.#guard?.() : null;
+      if (closed) return sendJson(res, 403, { error: closed }, nonce);
       try {
         const resEnroll = this.#twoFactorStore.completePasskeyEnrollment(postEnrollMatch[1], {
           credentialId: body.credentialId,
@@ -584,6 +597,9 @@ export class Auth2faServer {
           nonce,
         );
       }
+
+      const closed = preView && body.decision !== 'deny' ? await this.#guard?.() : null;
+      if (closed) return sendJson(res, 403, { error: closed }, nonce);
 
       const result = this.#approvalEngine.verify2faByToken(postMatch[1], {
         decision: body.decision,

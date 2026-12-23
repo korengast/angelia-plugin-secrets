@@ -45,14 +45,14 @@ import { codeIsLate, runWebLogin, parseLoginAddress } from './web-login.mjs';
 import { SELECTOR_FIELDS } from './login-action.mjs';
 import { unixSocketJsonRequest } from '../shared/http-transport.mjs';
 import { TAB_ID_RE, readChromeTabUrl } from '../shared/chrome-tab.mjs';
-import { applyPolicyEdit, assertPinsKept, summarizePolicy, vaultCoreChanged } from './policy-edit.mjs';
+import { applyPolicyEdit, assertPinsKept, summarizePolicy, vaultCoreChanged, twoFactorConfigProblem, twoFactorLevels, twoFactorUses } from './policy-edit.mjs';
 import { exportAngeliaEnv, exportEnvTarget } from './runners/env-export.mjs';
 import { RUNNER_USER_LINUX_ONLY, isRunnerUidPoisoned, poisonRunnerUid, reapRunnerUidProcesses, resolveRunnerIdentityAsync, runPinnedAction, validateActionArgs, withRunnerUidLock } from './runners/script-runner.mjs';
 import { assertAbsoluteSafePath, readFileSafe, resolveUserIds, verifyParentDirSafe, writeFileAtomicSafe } from './security/fs-safe.mjs';
 import { sanitizeGDriveError } from './storage/sync-gdrive.mjs';
 import { zeroBuffer } from './storage/vault.mjs';
 import { DropServer } from './web/drop-server.mjs';
-import { entryPortNotice, newFactorNotice } from './approval-text.mjs';
+import { TWO_FACTOR_OFF, entryPortNotice, newFactorNotice, twoFactorOffNotice } from './approval-text.mjs';
 import { TunnelManager } from './web/tunnels.mjs';
 import { logMetadataOnly } from './security/fs-safe.mjs';
 
@@ -318,6 +318,8 @@ export class BrokerCore {
   #maxConcurrentPeerCred;
   #maxPeerCredFailuresPerMin;
   #tunnelManager;
+  /** The last look at Tailscale Funnel for the port of the 2FA page. @type {{ at: number, result: Promise<string | null> | null }} */
+  #funnelCheck = { at: -Infinity, result: null };
   #dropStore;
   #dropServer;
   #actionSecretsCalls = [];
@@ -461,6 +463,7 @@ export class BrokerCore {
       onThrottledAudit: (bucketKey, entry) => this.#recordThrottledAudit(bucketKey, entry),
       onSubmit: (drop, decrypted) => this.#handleDropSubmission(drop, decrypted),
     });
+    this.#auth2faServer?.setGuard?.(() => this.#funnelProblem());
     this.#auth2faServer?.setOnApproved?.((approval) => this.#handle2faApproved(approval));
     this.#approvalEngine.setOnApproved?.((summary) => this.#onActionApproved(summary));
   }
@@ -579,6 +582,47 @@ export class BrokerCore {
       type: 'vault-locked',
       text: `Secrets: automatic unlock failed: ${text}. The vault is locked, send /secret unlock.`,
     });
+  }
+
+  /** Which part of 2FA is missing here ('page' or 'factor'), or null. */
+  #twoFactorMissing() {
+    if (!this.#auth2faServer) return 'page';
+    return this.#twoFactorStore?.hasEnrolledFactors() ? null : 'factor';
+  }
+
+  /** Why the 2FA page may not be used now: Tailscale Funnel opens its port to the internet. Null for a page without Tailscale. */
+  async #funnelProblem({ maxAgeMs = 0 } = {}) {
+    if (this.#monoNow() - this.#funnelCheck.at < maxAgeMs) return this.#funnelCheck.result;
+    const at = this.#monoNow();
+    const result = this.#askFunnel();
+    this.#funnelCheck = { at, result };
+    return result;
+  }
+
+  async #askFunnel() {
+    const origin = this.#policy.transport?.tailnet_origin;
+    const u = origin ? new URL(origin) : null;
+    if (!u?.hostname.endsWith('.ts.net')) return null;
+    try {
+      await this.#tunnelManager?.verifyPortNotFunneled?.(Number(u.port) || 443);
+      return null;
+    } catch (err) {
+      return `the 2FA page is closed: ${err?.message || String(err)}`;
+    }
+  }
+
+  /** Why nobody could answer a 2FA request now, or null. */
+  async #twoFactorProblem() {
+    const missing = this.#twoFactorMissing();
+    // An agent can ask often: one look every few seconds. The answer itself is checked fresh (setGuard).
+    return missing ? TWO_FACTOR_OFF[missing].en : this.#funnelProblem({ maxAgeMs: 5_000 });
+  }
+
+  /** At the start: a policy that needs 2FA where it cannot work still loads, and the owner hears it. */
+  reportTwoFactor() {
+    const uses = twoFactorUses(this.#policy);
+    const why = uses.length > 0 ? this.#twoFactorMissing() : null;
+    if (why) this.emitNotice({ type: '2fa-off', ...twoFactorOffNotice({ uses, why }) });
   }
 
   #hasNoticeChannel() {
@@ -1324,6 +1368,7 @@ export class BrokerCore {
       ),
       hasNoticeChannel: this.#hasNoticeChannel(),
       hasOwners: this.#policy.owners.length > 0,
+      twoFactorProblem: twoFactorConfigProblem(this.#policy, this.#twoFactorMissing()),
       agentGroup: this.#policy.transport?.agent_group ?? 'angelia',
       ownerTurnProfiles,
       profiles,
@@ -1762,6 +1807,10 @@ export class BrokerCore {
             error: 'secret deletion over chat requires enrolled 2FA; use angelia-secrets-admin delete',
           },
         };
+      }
+      const no2fa = body?.approvalId ? null : await this.#twoFactorProblem();
+      if (no2fa) {
+        return { status: 403, json: { ok: false, error: `secret deletion over chat needs 2FA, and that does not work here: ${no2fa}` } };
       }
       let targetName;
       try {
@@ -2758,6 +2807,8 @@ export class BrokerCore {
             },
           };
         }
+        const closed = await this.#funnelProblem();
+        if (closed) return { status: 403, json: { ok: false, error: closed } };
         if (approvalId) {
           return {
             status: 403,
@@ -2910,6 +2961,8 @@ export class BrokerCore {
                 },
               };
             }
+            const closed = await this.#funnelProblem();
+            if (closed) return { status: 403, json: { ok: false, error: closed } };
             if (approvalId) {
               return {
                 status: 403,
@@ -3863,6 +3916,14 @@ export class BrokerCore {
       }
     } else if (!(gates.length === 1 && gates[0] === 'auto')) {
       if (!approvalId) {
+        const no2fa = gates.includes('ask-2fa') ? await this.#twoFactorProblem() : null;
+        if (no2fa) {
+          const error = `the owner must approve this with 2FA, and that does not work here: ${no2fa}. Tell the owner`;
+          // It counts like a refused lookup, so it cannot be used to find out which entries there are.
+          if (entryArg !== null) this.#recordEntryMiss(profile, actionName, error);
+          else this.#recordThrottledAudit('action-run:2fa-off', { op: 'action-run', caller: 'agent', profile, target: actionName, approval: gates.join('+'), verdict: 'denied', detail: error });
+          return { status: 403, json: { ok: false, error } };
+        }
         let ownerTurnVerified = false;
         if (gates.includes('owner-turn')) {
           const turnRes = await checkOwnerTurnNow();
@@ -4688,6 +4749,10 @@ export class BrokerCore {
     if (!this.#policyPath) {
       return { status: 400, json: { ok: false, error: 'no policy file configured; edit the policy by hand' } };
     }
+    const missing = op === 'set' && String(body.level ?? '').trim().toLowerCase() === '2fa' ? this.#twoFactorMissing() : null;
+    if (missing) {
+      return { status: 400, json: { ok: false, error: `the level 2fa cannot work here: ${TWO_FACTOR_OFF[missing].en}. "every" asks you each time` } };
+    }
     const run = async () => {
       let edited;
       let nextPolicy;
@@ -5494,6 +5559,11 @@ export class BrokerCore {
             'vault backend, path, unlock, keyfile, cipher, kdf, group, or sync target/scope changed; broker restart is required',
           );
         }
+        // A level that is new. One that was there before stays: the logins under it are refused with the reason.
+        const missing = this.#twoFactorMissing();
+        const before = twoFactorLevels(this.#policy);
+        const added = missing ? twoFactorLevels(nextPolicy).filter((x) => !before.includes(x)) : [];
+        if (added.length > 0) throw new Error(`2fa cannot work here (${added.join(', ')}): ${TWO_FACTOR_OFF[missing].en}`);
         this.#policy = nextPolicy;
         this.#windowGrants.clear();
         this.#tunnelManager?.updateConfig?.({
@@ -5549,6 +5619,7 @@ export class BrokerCore {
     adminMode = 0o600,
     agentGid,
   }) {
+    this.reportTwoFactor();
     const useAgentFd = Number.isInteger(agentFd) && agentFd >= 3;
     const useAdminFd = Number.isInteger(adminFd) && adminFd >= 3;
     if (!useAgentFd) safeUnlinkSocket(agentSocket, this.#enforceRootSocketParent);

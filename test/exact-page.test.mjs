@@ -20,7 +20,7 @@ import { parseYamlLite } from '../src/broker/yaml-lite.mjs';
 import { collectConfigWarnings } from '../src/plugin/checks.mjs';
 import { registerWithTestOverridesForTests } from '../src/plugin/index.mjs';
 import { buildChromeLogin, setupEasyLogin } from '../scripts/setup-easy-login.mjs';
-import { makeTempDir, sha256Hex } from './helpers/index.mjs';
+import { fake2fa, makeTempDir, sha256Hex } from './helpers/index.mjs';
 
 const FAST_KDF = { algorithm: 'argon2id', memory: 8192, passes: 1, parallelism: 1 };
 const PASS = 'Fake-Master-Pass-12';
@@ -461,7 +461,7 @@ test('several entries fit: the page is remembered for the chosen one only', asyn
 });
 
 test('an action with 2FA of its own asks for a new page with 2FA only', async (t) => {
-  const h = await setup(t, { approval: '[ask-2fa]' });
+  const h = await setup(t, { approval: '[ask-2fa]', broker: fake2fa() });
   const r = await h.run();
   assert.deepEqual(r.json.required, ['ask-2fa'], 'the own 2FA is the floor');
   assert.match(h.notice(r), /New page/);

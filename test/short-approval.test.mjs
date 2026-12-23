@@ -578,12 +578,26 @@ test('a restart: the old message answers nothing, and its quote gives the agent 
   assert.notEqual((await h.run(a.body)).ok, true);
 });
 
-test('2FA: a swipe never approves, and says what does', async (t) => {
-  const h = await plugin(t, { ...HE, approval: '[ask-2fa]' });
-  const a = await h.ask({});
-  assert.doesNotMatch(a.msg.text, /החלק|\/secret approve/);
-  assert.match(await h.say('כן', { to: a.msg.id }), /דורשת 2FA/);
-  assert.equal((await h.run({ ...a.body, waitMs: 50 })).status, 'approval_pending');
+test('on a Mac there is no 2FA page: the level is refused, and a policy that has it loads and says so', async (t) => {
+  const h = await plugin(t, HE);
+  for (const what of ['money', 'default', 'entry Site', 'action chrome-login']) {
+    assert.match(await h.command_(`policy set ${what} 2fa`), /failed: the level 2fa cannot work here: this installation has no 2FA page[^]*"every" asks you each time/, what);
+  }
+  assert.equal((await h.run({ waitMs: undefined })).http, 202, 'nothing changed: the bank still asks');
+
+  const old = await plugin(t, { ...HE, levels: 'approval_levels:\n  default: every\n  money: 2fa\n' });
+  assert.match(old.sent[0].text, /המדיניות דורשת 2FA \(\u2068level money\u2069\), וזה לא יכול לעבוד/);
+  const n = old.sent.length;
+  const r = await old.run({ waitMs: undefined });
+  assert.equal(r.http, 403);
+  assert.match(r.error, /must approve this with 2FA, and that does not work here: this installation has no 2FA page/);
+  assert.equal(old.sent.length, n, 'no message that nobody can answer');
+  old.tab = 'https://site.example/login';
+  assert.equal((await old.run({ args: ['Site', '7', 'site.example'], waitMs: undefined })).http, 202, 'the other logins work');
+  assert.match(await old.command_('policy set money every'), /Policy updated/);
+});
+
+test('2FA links do not reach the agent', () => {
   assert.equal(maskApprovalCodes(`x https://b.example/2fa/${'a'.repeat(64)} y`), 'x https://b.example/2fa/[hidden] y');
 });
 

@@ -375,6 +375,11 @@ export class TunnelManager {
     await this.#verifyTailscaleServeStatus(dropPort);
   }
 
+  /** Throws when Tailscale Funnel opens this port to the internet, or when that cannot be found out. */
+  async verifyPortNotFunneled(port) {
+    await this.#verifyTailscaleServeStatus(port);
+  }
+
   async #startTailscale(localPort) {
     const dropPort = this.#tailscaleDropPort;
     await this.#cleanupTailscaleServe(dropPort);

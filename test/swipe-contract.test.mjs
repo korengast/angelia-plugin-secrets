@@ -51,7 +51,7 @@ async function plugin(t, { features = ['reply-handler'], send = null, limits = {
   } });
   t.after(async () => { await h.stop(); server.closeAllConnections(); server.close(); });
   h.ask = async (code = 'AAAA-BBBB-CCCC-DDDD', { left = 300_000, required = ['ask'], choices = 0 } = {}) => {
-    const texts = renderApproval({ kind: 'action', profile: 'ops', action: 'a', required, satisfied: [], code, choices, verifyUrl: 'https://box.example/2fa/x', ttlMs: 300_000, view: { type: 'login', host: 'site.example', entries: [], page: null } });
+    const texts = renderApproval({ kind: 'action', profile: 'ops', action: 'a', required, satisfied: [], code: required.includes('ask') ? code : null, choices, verifyUrl: 'https://box.example/2fa/x', ttlMs: 300_000, view: { type: 'login', host: 'site.example', entries: [], page: null } });
     h.notices.push({ id: `n${Math.random()}`, text: `${texts.en.body}\n${texts.en.code}`, reply: { code: required.includes('ask-2fa') ? null : code, choices, expiresAt: Date.now() + left, texts } });
     await h.flush();
     return `m${h.n}`;
@@ -116,6 +116,14 @@ test('as many messages as the core remembers: a late yes to an old one gets a li
   now = 48 * 3_600_000;
   s.track(['newer'], reply, 'en');
   assert.match(await say('first-b'), /^Too late/);
+});
+
+test('2FA: a swipe never approves, and says what does', async (t) => {
+  const h = await plugin(t);
+  const id = await h.ask('AAAA-BBBB-CCCC-DDDD', { required: ['ask-2fa'] });
+  assert.doesNotMatch(h.sent.at(-1).text, /[Ss]wipe|\/secret approve/);
+  assert.match(await h.swipe(id, 'yes'), /does not approve this request\. It needs 2FA/);
+  assert.equal(h.asked.length, 0);
 });
 
 test('called three times at once and again: one request to the broker', async (t) => {

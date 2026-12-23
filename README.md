@@ -22,7 +22,7 @@ Secrets broker and plugin for Angelia.
   - `set <name> [--notes <text>] [--stdin]`, `field <entry> <field> <value>` (a login field of an entry, see [Login browser on Linux](#login-browser-on-linux)), `delete <name>`, `unlock [--stdin]`
   - `drop set <name> [--via <localhost|tailscale|cloudflared>] [--ttl <sec>]`, `drop unlock [--via <localhost|tailscale>]`, `drop once <action> [--secret-name <name>] [--via <...>] [-- <args...>]`, `drop list`, `drop cancel <id|all>`
   - `export-env <target>`, `export-angelia-env --dest <path> --keys <k1,k2> [--owner <user>]`
-  - `2fa status`, `2fa enroll-totp [--label <label>] [--stdin]`, `2fa enroll-passkey [--label <label>] [--origin <url>] [--rp-id <host>]`, `2fa reset-lockout`
+  - `2fa status`, `2fa enroll-totp [--label <label>] [--stdin]`, `2fa enroll-passkey [--label <label>] [--origin <url>] [--rp-id <host>] [--stdin]` (waits for the new passkey and asks you to confirm its id), `2fa reset-lockout`
   - `audit [--limit <n>]`, `audit-prune [--keep <n>] [--offline --local-dir <dir>]` (defaults to `--keep 4`; sequence numbers persist monotonically across prunes; offline commands must run stopped and as the state-dir owner)
   Secret input is read only via `--stdin` or interactive `/dev/tty` prompts (argv secret flags are rejected).
 - `src/plugin/index.mjs`: Angelia host plugin wiring `/secret` (`status|list [prefix]|set [login]|once|unlock|sync|approve|deny|lock|delete|cancel|policy|pages`), `/plugins/secrets/*` routes, daemon-side `claude-login` / `gh-login` consumers (`src/plugin/claude-login.mjs`), sync status snapshots, config checks, runtime Mode A (`mode: "local"`) enforcement, and out-of-band notice delivery. Plugin config keys (`plugins.secrets.config`): `mode` (`"broker"` | `"local"`), `agent_socket`, `socket_timeout_ms`, `approval_chat`, `owners`, `broker_group`, `agent_group`, `runner_group`, `policy_path`, `local_dir`, `unlock`, `claude_login_tmux_target`, `tmux_socket`, `tmux_bin`, `tmux_bracketed_paste`, `tmux_send_enter`, `skip_tmux_pane_precheck`, `gh_git_protocol`, `gh_bin`.
@@ -65,7 +65,7 @@ Key fields in `policy.yaml`:
   - `agent_group`: Shared Unix group permitted to connect to `agent.sock` (default `angelia`).
   - `turn_origin_socket`: turns on chat and owner-turn verification. The broker does not connect to this path: it asks the daemon over the daemon's own verified `agent.sock` connection (see "Turn-origin relay"). Keep it equal to routing.yaml `turn_origin.socket.path`, which the plugin needs.
   - `daemon_systemd_unit` (Linux): Daemon service identifier for process identity verification across all `/daemon/*` and `/owner/*` routes (`/daemon/notices`, `/daemon/drop-claim`, `/daemon/origin/poll`, `/daemon/origin/answer`, `/owner/list`, `/owner/lock`, `/owner/approve`, `/owner/delete`, `/owner/sync`, `/owner/drop/create`, `/owner/drop/cancel`). The old `daemon_launchd_label` key is refused: macOS runs Mode A.
-  - `tailnet_origin`, `rp_id`, `tailnet_2fa_port`: WebAuthn origin, relying-party ID, and loopback port (`127.0.0.1`) for `ask-2fa` and passkey enrollment (`https:` or `http://localhost`).
+  - `tailnet_origin`, `rp_id`, `tailnet_2fa_port`: WebAuthn origin, relying-party ID, and loopback port (`127.0.0.1`) for `ask-2fa` and passkey enrollment (`https:` or `http://localhost`). See [2FA](#2fa-linux).
   - `notice_script`: Pinned `{ path, sha256 }` executable invoked on owner notices. The broker writes one JSON object per line to stdin: `{ id, ts, type, text, approvalId? }`.
 
 If `transport.notice_script` is omitted while `daemon_systemd_unit` is configured, notices are buffered on the broker and polled/acked non-lossily by the plugin via `POST /daemon/notices` (restricted to the daemon process) and delivered to the owner DM `approval_chat` (or `defaults.handoff`).
@@ -163,6 +163,24 @@ A login at such a site asks every time (level `money`), also when the entry has 
 - in `money_hosts`, a top-level list in the policy for sites that the list does not have: `money_hosts: [broker.example]`. `/secret policy show` lists them; a chat command cannot change them.
 
 A level that you give the entry or its group by name still wins. The message then says that this is a bank site with a weaker level. Without an `approval_levels` block these logins ask on each run too. `match` uses the same rule, so it only counts such entries.
+
+### 2FA (Linux)
+
+A request at level `2fa`, or of an action with `ask-2fa`, is answered on a page of the broker, with a passkey or a 6-digit code. The page says what the message says. It needs three things, in this order:
+
+1. **The page on your tailnet.** The broker serves it on `127.0.0.1:9443` (`tailnet_2fa_port`). As root: `tailscale serve --bg --https=9443 http://127.0.0.1:9443`. Never use `tailscale funnel` for this port: the broker looks, and while Funnel is on, or `tailscale serve status` does not answer, it asks and accepts nothing there.
+2. **Its address in the policy**, then `systemctl restart angelia-secrets`:
+
+```yaml
+transport:
+  tailnet_origin: https://box.example.ts.net:9443   # without it, the link opens only on the server itself
+  rp_id: box.example.ts.net
+```
+
+3. **One factor.** `angelia-secrets-admin 2fa enroll-passkey` prints a link for the device that gets the passkey, and waits. The page and the terminal then show the id of the new passkey, and it counts only after your `yes` in the terminal. Never paste that link into a chat. `2fa enroll-totp` is for an app with codes. You get a message in the chat for each new factor.
+
+- **Without a page or a factor, `2fa` is refused** when you set it from the chat and when `reload-policy` finds it new. A policy that has it already still loads: a message says so at each start, and these requests are refused with the reason. A Mac has no 2FA page: use `every`.
+- **Wrong answers.** Five in 15 minutes lock 2FA for 15 minutes, also over a restart. An unknown passkey counts only for its own request. After 20 wrong codes in 24 hours, codes are refused until the oldest one is a day old; a passkey still works. `angelia-secrets-admin 2fa reset-lockout` ends both.
 
 ## The exact login page
 

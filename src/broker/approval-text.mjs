@@ -213,6 +213,18 @@ export function entryPortNotice({ title, port }) {
     `כספת: הרשומה ${clean(title)} לא שימשה. בכתובת שלה יש פורט ${port}, וכניסות עובדות רק בפורט הרגיל (443). אם עמוד הכניסה הוא בפורט הרגיל, מחק את הפורט מהכתובת שברשומה.`);
 }
 
+/** Why nobody can answer with 2FA here. */
+export const TWO_FACTOR_OFF = Object.freeze({
+  page: { en: 'this installation has no 2FA page (on a Mac there is none)', he: 'בהתקנה הזו אין עמוד 2FA (במק אין כזה)' },
+  factor: { en: 'no passkey and no authenticator app is enrolled (in a terminal: angelia-secrets-admin 2fa enroll-passkey, or enroll-totp)', he: `לא נרשם מפתח גישה (passkey) או אפליקציית קודים (במסוף: ${iso('angelia-secrets-admin 2fa enroll-passkey')} או ${iso('enroll-totp')})` },
+});
+
+/** At the start: the policy asks for 2FA in `uses`, and it cannot work. */
+export function twoFactorOffNotice({ uses, why }) {
+  return both(`Secrets: the policy asks for 2FA (${uses.map(clean).join(', ')}), and that cannot work: ${TWO_FACTOR_OFF[why].en}. Until you change this, each of these requests is refused.`,
+    `כספת: המדיניות דורשת 2FA (${uses.map(clean).join(', ')}), וזה לא יכול לעבוד: ${TWO_FACTOR_OFF[why].he}. עד שתשנה את זה, כל בקשה כזו נדחית.`);
+}
+
 /** A new passkey or authenticator app can approve from now on. */
 export function newFactorNotice({ passkey, label, id = '' }) {
   const name = `${clean(label)}${id ? ` (id ${clean(id)})` : ''}`;

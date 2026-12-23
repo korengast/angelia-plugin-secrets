@@ -2,6 +2,7 @@ import { publicSuffixProblem } from '../broker/entry-select.mjs';
 import { existsSync, lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { twoFactorConfigProblem } from '../broker/policy-edit.mjs';
 import { isListedOwnerId, loadPolicy } from '../broker/policy.mjs';
 import { pageCheckState } from '../broker/login-script.mjs';
 import { isInsidePath } from '../broker/security/fs-safe.mjs';
@@ -468,6 +469,9 @@ export async function checkSecretsConfig(cfg, stateDir, pluginConfig = {}, opts 
   if (!Array.isArray(owners) || owners.length === 0) {
     issues.push('secrets plugin: turn_origin.owners (or plugin config owners) is empty; /secret DM commands will deny everyone');
   }
+
+  const no2fa = mode === 'local' && policy ? twoFactorConfigProblem(policy, 'page') : brokerSummary?.twoFactorProblem;
+  if (no2fa) issues.push(`secrets plugin: ${no2fa}`);
 
   const approvalChat = pluginConfig.approval_chat ?? cfg?.defaults?.handoff;
   if (typeof approvalChat !== 'string' || !/^(whatsapp|telegram):\S+$/.test(approvalChat)) {

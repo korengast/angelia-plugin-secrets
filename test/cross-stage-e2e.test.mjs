@@ -551,8 +551,9 @@ profiles:
       send: async (chat, text) => { sentNotices.push({ chat, text }); },
     });
     // Broker mode is Linux only; on a macOS test host the checker names that and nothing else.
-    // This host is an Angelia without the reply feature: one line about swipes, and nothing else.
-    assert.deepEqual((await harness.configCheckers[0](cfg, dir)).filter((m) => !m.includes('not supported on macOS: macOS runs Mode A')).map((l) => l.slice(0, 21)), ['swipe answers are off']);
+    // This host is an Angelia without the reply feature: one line about swipes. And no factor is enrolled yet for
+    // the action that asks for 2FA.
+    assert.deepEqual((await harness.configCheckers[0](cfg, dir)).filter((m) => !m.includes('not supported on macOS: macOS runs Mode A')).map((l) => l.slice(0, 21)), ['secrets plugin: the p', 'swipe answers are off']);
 
     // b. Admin CLI enrolls TOTP + WebAuthn passkey, sets CRM_API_KEY via stdin, syncs to Drive
     const totpSetup = twoFactorStore.beginTotpEnrollment({ label: 'e2e-totp' });

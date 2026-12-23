@@ -619,6 +619,7 @@ function registerImpl(api, testOverrides) {
     for (const alert of pendingStartupAlerts) {
       localBroker.emitNotice(alert);
     }
+    localBroker.reportTwoFactor();
     if (loginPagesProblem) {
       localBroker.emitNotice({ type: 'login-pages-unusable', text: `Secrets: ${loginPagesProblem}. Each login page asks again.` });
     }

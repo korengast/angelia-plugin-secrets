@@ -8,11 +8,12 @@ import { BrokerCore } from '../src/broker/core.mjs';
 import { parseAndValidatePolicy } from '../src/broker/policy.mjs';
 import { LocalAesVault } from '../src/broker/storage/local-aes.mjs';
 import { UnlockManager } from '../src/broker/storage/unlock.mjs';
+import { TunnelManager } from '../src/broker/web/tunnels.mjs';
 import { Auth2faServer } from '../src/broker/web/auth-2fa-server.mjs';
 import { DropLinkRegistry } from '../src/plugin/drop-guard.mjs';
 import { maskApprovalCodes } from '../src/plugin/swipe-answers.mjs';
 import { runAdminCli } from '../bin/angelia-secrets-admin.mjs';
-import { makeTempDir } from './helpers/index.mjs';
+import { fakeServeStatus, makeTempDir, sha256Hex } from './helpers/index.mjs';
 import { softPasskey } from './helpers/passkey.mjs';
 
 const T0 = 1_700_000_010_000;
@@ -147,12 +148,26 @@ test('guessing codes: at most 20 wrong ones in a day, whatever the pace and also
 });
 
 /** The admin routes of a real broker around the store of `h`, as the terminal command uses them. */
-async function admin(t, h) {
+async function admin(t, h, { policy = '', tunnelManager = undefined, web = h.web } = {}) {
   const vault = new LocalAesVault(join(h.dir, 'v.enc'), { kdf: { algorithm: 'argon2id', memory: 8192, passes: 1, parallelism: 1 } });
+  await vault.create('pass-for-tests');
+  const script = join(h.dir, 'a.sh');
+  const bytes = '#!/bin/sh\necho ok\n';
+  writeFileSync(script, bytes, { mode: 0o700 });
+  h.policyPath = join(h.dir, 'policy.yaml');
+  h.policyText = (more) => `version: 1
+owners: ["whatsapp:10000000001"]
+vault: {backend: local-aes, path: ${join(h.dir, 'v.enc')}, unlock: sealed}
+actions:
+  mail: {script: ${script}, sha256: ${sha256Hex(bytes)}, secrets: [], inject: stdin, approval: [ask]}
+profiles:
+  ops: {allow_actions: [mail], chats: ["whatsapp:10000000009"]}
+${more}`;
+  writeFileSync(h.policyPath, h.policyText(policy), { mode: 0o600 });
   const broker = new BrokerCore({
-    policy: parseAndValidatePolicy(`version: 1\nowners: ["whatsapp:10000000001"]\nvault: {backend: local-aes, path: ${join(h.dir, 'v.enc')}, unlock: sealed}\nactions: {}\nprofiles: {}\n`),
-    vault, unlockManager: new UnlockManager({ vault, mode: 'sealed' }), stagingRoot: join(h.dir, 'staging'), twoFactorStore: h.store, approvalEngine: h.engine, auth2faServer: h.web,
-    enforceRootOwnership: false, allowInsecureDaemonRoutes: true, requireChatAuth: false, onNotice: (n) => h.notices.push(n), now: h.now,
+    policy: parseAndValidatePolicy(h.policyText(policy)), policyPath: h.policyPath, policyLoadOpts: { enforceOwnership: false, forbidGit: false }, tunnelManager,
+    vault, unlockManager: new UnlockManager({ vault, mode: 'sealed' }), stagingRoot: join(h.dir, 'staging'), twoFactorStore: h.store, approvalEngine: h.engine, auth2faServer: web,
+    allowSameUidFallback: true, allowNoCgroup: true, enforceRootOwnership: false, allowInsecureDaemonRoutes: true, requireChatAuth: false, onNotice: (n) => h.notices.push(n), now: h.now,
   });
   h.notices = [];
   t.after(() => broker.shutdown());
@@ -256,4 +271,67 @@ test('a passkey link in a message does not reach the agent, in any form', () => 
   assert.doesNotMatch(guard.scan(`x ${encodeURIComponent(link)}`).masked, /abab/);
   for (const split of [link.replace('/enroll', '/enr\noll'), link.slice(0, -20) + '\n' + link.slice(-20), link.replace('enroll', 'en​roll')]) assert.equal(guard.scan(split).residual, true, JSON.stringify(split));
   assert.equal(guard.scan(`the page /2fa/enroll/ and ${'ab'.repeat(32)}`).residual, false);
+});
+
+const MAIL_2FA = 'approval_levels:\n  actions: {mail: 2fa}\n';
+const run = (h) => h.broker.handleAgentRequest('POST', '/run', { profile: 'ops', chatKey: 'whatsapp:10000000009', action: 'mail', args: [] });
+const edit = (h, level) => h.broker.handleAgentRequest('POST', '/owner/policy', { ownerId: 'whatsapp:10000000001', op: 'set', kind: 'action', name: 'mail', level });
+const reload = (h, more) => {
+  writeFileSync(h.policyPath, h.policyText(more), { mode: 0o600 });
+  return h.broker.handleAdminRequest('POST', '/admin/reload-policy', {});
+};
+
+test('the level 2fa needs a factor: refused from the chat and at a reload; an old policy loads, warns and refuses', async (t) => {
+  const h = await setup(t);
+  h.store = new TwoFactorStore(join(h.dir, 'empty.json'));
+  await admin(t, h);
+  const chat = await edit(h, '2FA');
+  assert.equal(chat.status, 400);
+  assert.match(chat.json.error, /2fa cannot work here: no passkey and no authenticator app is enrolled/);
+  const again = await reload(h, MAIL_2FA);
+  assert.equal(again.status, 400);
+  assert.match(again.json.error, /2fa cannot work here \(level of action mail\): no passkey/);
+  assert.equal((await run(h)).status, 202, 'the policy before it stays in force');
+
+  const old = await setup(t);
+  old.store = new TwoFactorStore(join(old.dir, 'empty.json'));
+  await admin(t, old, { policy: MAIL_2FA });
+  old.broker.reportTwoFactor();
+  assert.match(old.notices[0].texts.en, /asks for 2FA \(⁨level of action mail⁩\), and that cannot work: no passkey/);
+  assert.match(old.notices[0].texts.he, /לא נרשם מפתח גישה/);
+  const r = await run(old);
+  assert.equal(r.status, 403);
+  assert.match(r.json.error, /with 2FA, and that does not work here: no passkey/);
+  assert.equal(old.notices.length, 1, 'no message that nobody can answer');
+  assert.equal((await reload(old, `${MAIL_2FA}money_hosts: [a.example]\n`)).status, 200, 'another change of that policy still loads');
+  const { json } = await old.broker.handleAgentRequest('GET', '/config-summary');
+  assert.match(json.twoFactorProblem, /asks for 2FA \(level of action mail\), but no passkey/);
+
+  const good = await setup(t);
+  await admin(t, good);
+  assert.equal((await edit(good, '2fa')).status, 200);
+  assert.deepEqual((await run(good)).json.required, ['ask-2fa']);
+});
+
+test('Tailscale Funnel on the port of the 2FA page: no request goes out, and no answer counts', async (t) => {
+  const h = await setup(t);
+  const transport = 'transport: {tailnet_origin: "https://box.example.ts.net:9443", rp_id: box.example.ts.net}\n';
+  let port = null;
+  const tunnelManager = new TunnelManager({ tailscaleBin: '/opt/tailscale', execFileFn: async () => fakeServeStatus(port)() });
+  await admin(t, h, { policy: `${MAIL_2FA}${transport}`, tunnelManager });
+  const req = h.ask();
+  port = 9443;
+  const r = await run(h);
+  assert.equal(r.status, 403);
+  assert.match(r.json.error, /the 2FA page is closed: [^]*port 9443: Tailscale Funnel must not be enabled/);
+  assert.match((await h.totp(req, h.code())).json.error, /Funnel must not be enabled/);
+  assert.equal(h.engine.getPending(req.id).status, 'pending');
+  port = 443;
+  assert.equal((await h.totp(req, h.code())).status, 200, 'another port does not matter');
+  const byHeader = await fetch(req.url, { headers: { 'tailscale-funnel-request': '?1' } });
+  assert.equal(byHeader.status, 403);
+
+  const broken = await setup(t);
+  await admin(t, broken, { policy: `${MAIL_2FA}${transport}`, tunnelManager: new TunnelManager({ tailscaleBin: '/opt/tailscale', execFileFn: async () => { throw new Error('no answer'); } }) });
+  assert.match((await run(broken)).json.error, /the 2FA page is closed: [^]*no answer/, 'not known is not open');
 });

@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { sha256Hex } from './helpers/index.mjs';
+import { fakeServeStatus, sha256Hex } from './helpers/index.mjs';
 import { softPasskey } from './helpers/passkey.mjs';
 const execFileAsync = promisify(execFile);
 import plugin from '../src/plugin/index.mjs';
@@ -22,6 +22,7 @@ import { parseAndValidatePolicy } from '../src/broker/policy.mjs';
 import { AuditLogger } from '../src/broker/security/audit.mjs';
 import { LocalAesVault } from '../src/broker/storage/local-aes.mjs';
 import { UnlockManager } from '../src/broker/storage/unlock.mjs';
+import { TunnelManager } from '../src/broker/web/tunnels.mjs';
 import { runAdminCli } from '../bin/angelia-secrets-admin.mjs';
 import { createBrokerFromOptions, parseBrokerArgs, parseSystemdListenFds } from '../bin/angelia-secrets-broker.mjs';
 
@@ -236,6 +237,7 @@ profiles:
       unlockManager,
       twoFactorStore,
       approvalEngine,
+      auth2faServer: { baseUrl: 'http://127.0.0.1:9443' },
       audit,
       stagingRoot: join(dir, 'staging'),
       workspaceDirs: [wsDir],
@@ -1804,6 +1806,7 @@ transport:
       twoFactorStore: twoFaRace,
       approvalEngine: appEngRace,
       auth2faServer: auth2faRace,
+      tunnelManager: new TunnelManager({ tailscaleBin: '/opt/tailscale', execFileFn: fakeServeStatus() }),
       audit: poolAudit,
       stagingRoot: join(poolDir, 'staging'),
       enforceRootOwnership: false,
