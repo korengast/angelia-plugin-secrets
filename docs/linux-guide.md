@@ -120,11 +120,11 @@ ends: in 30 minutes, or with: angelia-secrets close all
 
 If the first line is `ok: the login box is gone...`, the agent has to look at the page. A success field (below) makes this sure.
 
-The agent uses the address in Python Playwright. Install it one time, as root:
+The agent uses the address in Python Playwright. Install it one time, as root (the file names the version and a hash for each download):
 
 ```
 angelia-daemon run python3 -m venv /home/angelia/playwright &&
-angelia-daemon run /home/angelia/playwright/bin/pip install playwright==1.65.3
+angelia-daemon run /home/angelia/playwright/bin/pip install --require-hashes --no-deps --only-binary :all: -r /opt/angelia-secrets/deploy/linux/playwright-requirements.txt
 ```
 
 The agent saves this as `title.py`, runs `/home/angelia/playwright/bin/python title.py` and gives it the address on stdin (arguments show in `ps` to all profiles):

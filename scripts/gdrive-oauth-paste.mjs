@@ -6,9 +6,10 @@
 // the human copies the full address-bar URL (it carries a one-time code) and pastes it back.
 // Step B (finish): reads that pasted URL from STDIN (never argv), checks state, exchanges the
 // code with the PKCE verifier, and writes an authorized_user credentials file (0600).
+// The default scope reaches only files that this app opened or made. `--scope drive` reaches the whole Drive.
 // It never prints the code, the client secret, or any token.
 //
-//   node scripts/gdrive-oauth-paste.mjs start  --client <client.json> --state-dir <dir> [--scope drive|drive.file]
+//   node scripts/gdrive-oauth-paste.mjs start  --client <client.json> --state-dir <dir> [--scope drive.file|drive]
 //   node scripts/gdrive-oauth-paste.mjs finish --client <client.json> --state-dir <dir> --out <creds.json>   < pasted-url
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync, constants } from 'node:fs';
@@ -18,7 +19,7 @@ const SCOPES = { drive: 'https://www.googleapis.com/auth/drive', 'drive.file': '
 const REDIRECT = 'http://127.0.0.1:53682/';
 
 function parseArgs(argv) {
-  const out = { cmd: argv[0], scope: 'drive' };
+  const out = { cmd: argv[0], scope: 'drive.file' };
   for (let i = 1; i < argv.length; i++) {
     const k = argv[i];
     if (k === '--client') out.client = argv[++i];

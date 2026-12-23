@@ -149,6 +149,13 @@ test('Linux: the whole setup, and a second run that changes nothing', async (t) 
   assert.equal(m.service, 'system');
   assert.equal(m.npm, 'angelia-gateway@0.4.48');
   assert.equal(m.operator, 'angelia-secrets');
+  // Playwright runs where passwords are typed, so each file has a hash, and nothing else is fetched.
+  const pip = m.calls.find((c) => c.includes('/pip install')) ?? '';
+  assert.match(pip, / --require-hashes --no-deps --only-binary :all: -r \/opt\/angelia-secrets\/deploy\/linux\/playwright-requirements\.txt$/);
+  const wanted = readFileSync(join(m.root, 'opt/angelia-secrets/deploy/linux/playwright-requirements.txt'), 'utf8').replace(/^#.*\n/gm, '').replace(/\\\n/g, '').trim().split('\n');
+  assert.deepEqual(wanted.map((l) => l.split('==')[0]), ['playwright', 'greenlet']);
+  for (const l of wanted) assert.match(l, /^[a-z]+==[\d.]+(?: +--hash=sha256:[0-9a-f]{64})+$/);
+  assert.ok(readFileSync(new URL('../README.md', import.meta.url), 'utf8').includes(`Playwright ${/playwright==(\S+)/.exec(wanted[0])?.[1]}`), 'the version in the README');
   // The approval chat is covered: the plugin is on at the top of the table, and nothing turns it off there.
   const { loadConfigText } = await loadAngelia(m.angeliaRoot);
   const cfg = loadConfigText(readFileSync(m.etc, 'utf8'), m.etc);

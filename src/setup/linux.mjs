@@ -28,7 +28,8 @@ const USER = 'angelia';
 const BROKER = 'angelia-secrets';
 const VAULT = '/var/lib/angelia-secrets';
 const POLICY = '/etc/angelia-secrets/policy.yaml';
-const PLAYWRIGHT = 'playwright==1.65.3';
+/** The version, with a hash for each file. The installer puts it there, where only root can change it and all can read it. */
+const PLAYWRIGHT = '/opt/angelia-secrets/deploy/linux/playwright-requirements.txt';
 const CHROME_DEB = 'https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb';
 const BROKER_UNITS = ['angelia-secrets-agent.socket', 'angelia-secrets-admin.socket', 'angelia-secrets.service'];
 const LOGIN_UNITS = ['angelia-login-browser.socket', 'angelia-login-session.socket', 'angelia-login-browser.service'];
@@ -509,7 +510,7 @@ async function installPlaywright({ P, must, asUser, who }, journal) {
   journal.add({ op: 'playwright', path: dir });
   const daemon = P('/usr/local/sbin/angelia-daemon');
   await must(daemon, ['run', '/usr/bin/python3', '-m', 'venv', dir], { timeoutMs: LONG });
-  await must(daemon, ['run', `${dir}/bin/pip`, 'install', PLAYWRIGHT], { timeoutMs: LONG });
+  await must(daemon, ['run', `${dir}/bin/pip`, 'install', '--require-hashes', '--no-deps', '--only-binary', ':all:', '-r', PLAYWRIGHT], { timeoutMs: LONG });
 }
 
 async function changeService({ o, ui, P, must, statusNow }, journal, oldPid) {

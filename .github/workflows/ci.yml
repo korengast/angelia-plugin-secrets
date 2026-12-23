@@ -133,10 +133,11 @@ jobs:
       - name: Python Playwright, the agent's tool
         if: matrix.part == 'pages' || matrix.part == 'session' || matrix.part == 'broker' || matrix.part == 'newest-playwright'
         env:
-          PACKAGE: ${{ matrix.part == 'newest-playwright' && 'playwright' || 'playwright==1.65.3' }}
+          NEWEST: ${{ matrix.part == 'newest-playwright' }}
         run: |
           sudo python3 -m venv /opt/pw || { sudo apt-get update -q && sudo apt-get install -yq python3-venv && sudo python3 -m venv /opt/pw; }
-          sudo /opt/pw/bin/pip install -q "$PACKAGE"
+          if [ "$NEWEST" = true ]; then sudo /opt/pw/bin/pip install -q playwright
+          else sudo /opt/pw/bin/pip install -q --require-hashes --no-deps --only-binary :all: -r deploy/linux/playwright-requirements.txt; fi
           /opt/pw/bin/python --version; /opt/pw/bin/pip list 2>/dev/null | grep -i playwright
       - name: The login flow, the password check and the agent's session, in Google Chrome against the sample site
         if: matrix.part == 'pages'
