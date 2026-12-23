@@ -21,10 +21,13 @@ Do all steps in one root shell: `sudo -i`, then `umask 022`. Replace `whatsapp:1
 cd /root && curl -fsSLO https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb &&
 apt-get install -y python3-venv && apt-get install -y --no-install-recommends ./google-chrome-stable_current_amd64.deb &&
 npm install -g --ignore-scripts --prefix /usr angelia-gateway &&
-install -D -m 640 -o root -g angelia /home/angelia/.angelia/workspace/routing.yaml /etc/angelia/routing.yaml &&
+install -d -m 755 /etc/angelia && install -m 640 -g angelia /dev/null /etc/angelia/routing.yaml &&
+setsid --wait runuser -u angelia -- cat /home/angelia/.angelia/workspace/routing.yaml > /etc/angelia/routing.yaml &&
 git clone https://github.com/korengast/angelia-plugin-secrets /opt/src/angelia-plugin-secrets &&
 /opt/src/angelia-plugin-secrets/deploy/install-broker.sh --login-browser --daemon --enable
 ```
+
+*Why `cat` as `angelia`:* agents can change that folder. If root copied the file itself, a link there could make it copy a file that only root may read. In this guide, root never reads or writes a path in the home of `angelia`; a process of that user does it.
 
 *Check:* the installer says that the sandbox is on, DNS works, and the network and memory rules are in force. If not, it names the problem in one line. In the log of `angelia-secrets`, `serve config denied` is normal until step 4: the service may not use Tailscale before that.
 
@@ -60,7 +63,7 @@ profiles:
     bin: /home/angelia/.local/bin/claude                        # only if this program is in the home
 ```
 
-A profile with logins also needs this in `.claude/settings.json` in its folder (the file must belong to `angelia`), because the sandbox stops its commands from opening a socket. This setting opens **all** sockets to that profile; the service of step 4 and the sandbox's own rules keep the dangerous ones out of reach (check 2):
+A profile with logins also needs this in `.claude/settings.json` in its folder, because the sandbox stops its commands from opening a socket. Edit it as the user `angelia`, not as root: `f=/home/angelia/.angelia/workspace/profiles/assistant/.claude; angelia-daemon run mkdir -p $f && angelia-daemon run nano $f/settings.json`. This setting opens **all** sockets to that profile; the service of step 4 and the sandbox's own rules keep the dangerous ones out of reach (check 2):
 
 ```json
 { "sandbox": { "network": { "allowAllUnixSockets": true } } }
@@ -181,7 +184,7 @@ systemctl restart angelia
 
 ## Undo
 
-**Only the login browser:** `/opt/src/angelia-plugin-secrets/deploy/install-broker.sh --uninstall-login-browser`. Take `web-login` out of the policy too (`actions` and `allow_actions`), then run `angelia-secrets-admin reload-policy`. Take `allowAllUnixSockets` out of each `.claude/settings.json` where you added it for step 3.
+**Only the login browser:** `/opt/src/angelia-plugin-secrets/deploy/install-broker.sh --uninstall-login-browser`. Take `web-login` out of the policy too (`actions` and `allow_actions`), then run `angelia-secrets-admin reload-policy`. Take `allowAllUnixSockets` out of each `.claude/settings.json` where you added it for step 3 (with `angelia-daemon run nano`, as there).
 
 **All of it.** Run the line above. Then go back to the old service and its table in the home. An agent without a sandbox could have changed that table, so read the list that `--check` shows before you accept it.
 
