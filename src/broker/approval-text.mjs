@@ -193,6 +193,19 @@ function render(lang, r) {
   return { body: lines.join('\n'), ...end, subject: head };
 }
 
+// Messages to the owner that are no request: { text, texts } for emitNotice. `text` is the English one.
+const both = (en, he) => ({ text: en, texts: { en, he: `${RTL}${he}` } });
+
+/** 2FA stopped after wrong answers. `day`: only the codes of the app, for a day; else everything, for `minutes`. */
+export function twoFactorLockNotice({ day, minutes }) {
+  const cmd = 'angelia-secrets-admin 2fa reset-lockout';
+  return day
+    ? both(`Secrets: too many wrong 2FA codes in one day, so codes from the app are refused for up to 24 hours. A passkey still works. If this was not you, somebody has your 2FA links. To end it now, in a terminal: ${cmd}`,
+      `כספת: יותר מדי קודי 2FA שגויים ביום אחד, ולכן קודים מהאפליקציה נדחים עד 24 שעות. מפתח גישה (passkey) עדיין עובד. אם זה לא אתה, למישהו יש את קישורי ה-2FA שלך. לסיום מיידי, במסוף: ${iso(cmd)}`)
+    : both(`Secrets: too many wrong 2FA answers, so 2FA is locked for ${minutes} minutes. After that it works again by itself. If this was not you, somebody has your 2FA links. To end the lock now, in a terminal: ${cmd}`,
+      `כספת: יותר מדי תשובות 2FA שגויות, ולכן ה-2FA נעול ל-${minutes} דקות. אחר כך הוא חוזר לעבוד לבד. אם זה לא אתה, למישהו יש את קישורי ה-2FA שלך. לסיום הנעילה עכשיו, במסוף: ${iso(cmd)}`);
+}
+
 /** One text per language for a request. */
 export function renderApproval(request) {
   return Object.fromEntries(LANGS.map((lang) => [lang, render(lang, request)]));

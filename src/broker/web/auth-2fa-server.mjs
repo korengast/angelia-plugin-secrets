@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readJsonBody, sendHtmlBody, sendJsonBody } from '../../shared/http-transport.mjs';
+import { twoFactorLockNotice } from '../approval-text.mjs';
 import { logMetadataOnly } from '../security/fs-safe.mjs';
 
 const MAX_VERIFY_BODY_BYTES = 16 * 1024;
@@ -613,7 +614,7 @@ export class Auth2faServer {
         void Promise.resolve(
           this.#onSecurityAlert({
             type: '2fa-lockout',
-            text: 'SECURITY ALERT: 2FA verification was globally locked after 5 failed attempts. Reset via angelia-secrets-admin 2fa reset-lockout.',
+            ...twoFactorLockNotice(result.alertOwner),
           }),
         ).catch((err) => logMetadataOnly('auth-2fa-server', 'security-alert-failed', err));
       }

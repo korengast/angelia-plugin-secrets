@@ -308,11 +308,11 @@ function registerImpl(api, testOverrides) {
       return false;
     }
     try {
+      const lang = langForChatKey(api.cfg, targetChat);
       if (!item.reply?.texts) {
-        await runtimeRef.send(targetChat, item.text, { source: null });
+        await runtimeRef.send(targetChat, item.texts?.[lang] ?? item.text, { source: null });
         return true;
       }
-      const lang = langForChatKey(api.cfg, targetChat);
       if (canSwipe && isPrivateChatKey(targetChat) && await sendTracked(targetChat, item, lang)) return true;
       await runtimeRef.send(targetChat, noticeText(item, { lang, swipe: false }), { source: null });
       return true;

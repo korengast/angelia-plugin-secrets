@@ -1,6 +1,7 @@
 // The 2FA page and its factors: what the page says, who may add a factor, and what wrong answers lock.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ApprovalEngine, TwoFactorStore, base32Decode, computeTotp } from '../src/broker/approvals.mjs';
 import { Auth2faServer } from '../src/broker/web/auth-2fa-server.mjs';
@@ -57,4 +58,82 @@ test('the 2FA page says what the message says: the site, the entry, the page and
   assert.doesNotMatch(html, /\/secret approve|<b>/, 'not the code for the chat, and no markup from the vault');
   assert.match(await page(other, 'en'), /wants to log in to ⁨site\.example/);
   assert.match(await page(bank, 'he-IL,he;q=0.9'), /מבקש להיכנס ללאומי/);
+});
+
+test('wrong codes lock 2FA for 15 minutes, also over a restart; then it works again by itself', async (t) => {
+  const alerts = [];
+  const h = await setup(t, { server: { onSecurityAlert: (a) => alerts.push(a) } });
+  for (let i = 0; i < 5; i++) assert.equal((await h.totp(h.ask(), '000000')).status, i < 4 ? 401 : 429);
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0].texts.en, /locked for 15 minutes[^]*works again by itself/);
+  assert.match(alerts[0].texts.he, /נעול ל-15 דקות/);
+  h.clock.ms += 14 * MIN;
+  assert.match((await h.totp(h.ask(), h.code())).json.error, /works again in 1 min/);
+  const again = new TwoFactorStore(h.path, { now: h.now });
+  again.load();
+  assert.equal(again.isLockedOut(), true, 'a restart does not end it');
+  assert.equal(again.verifyFactor({ kind: 'totp', code: h.code() }).status, 429);
+  h.clock.ms += MIN;
+  assert.equal(again.isLockedOut(), false);
+  assert.equal((await h.totp(h.ask(), h.code())).status, 200, 'no terminal needed');
+});
+
+test('a lock that an earlier version wrote ends too, and a wrong clock cannot make one longer', async (t) => {
+  const h = await setup(t);
+  const doc = JSON.parse(readFileSync(h.path, 'utf8'));
+  const load = (lockout) => {
+    writeFileSync(h.path, JSON.stringify({ ...doc, lockout }), { mode: 0o600 });
+    const s = new TwoFactorStore(h.path, { now: h.now });
+    s.load();
+    return s;
+  };
+  const old = load({ failedAttempts: 5, windowStartMs: h.clock.ms, lockedHard: true, lockedAt: h.clock.ms - MIN });
+  const wrong = load({ lockedUntil: h.clock.ms + 1000 * MIN });
+  assert.deepEqual([old.isLockedOut(), wrong.isLockedOut()], [true, true]);
+  h.clock.ms += 14 * MIN;
+  assert.deepEqual([old.isLockedOut(), wrong.isLockedOut()], [false, true]);
+  h.clock.ms += MIN;
+  assert.equal(wrong.isLockedOut(), false);
+});
+
+test('an unknown passkey locks only the request it was sent for', async (t) => {
+  const h = await setup(t);
+  const bad = h.ask();
+  const other = h.ask();
+  for (let i = 0; i < 6; i++) {
+    const r = await h.post(`${bad.url}/verify`, { kind: 'passkey', credentialId: `nobody${i}` });
+    assert.equal(r.status, i < 4 ? 401 : 429);
+  }
+  assert.equal(h.engine.getPending(bad.id).status, 'locked');
+  assert.equal((await h.totp(bad, h.code())).status, 429, 'also with a right code');
+  assert.equal(h.store.isLockedOut(), false);
+  assert.equal((await h.totp(other, h.code())).status, 200);
+});
+
+test('guessing codes: at most 20 wrong ones in a day, whatever the pace and also after a right one', async (t) => {
+  const alerts = [];
+  const h = await setup(t, { server: { onSecurityAlert: (a) => alerts.push(a) } });
+  const start = h.clock.ms;
+  let wrong = 0;
+  // Four tries, then a pause that is long enough for the short counter; the owner logs in between.
+  for (let round = 0; round < 8; round++) {
+    for (let i = 0; i < 4; i++) if (h.store.verifyFactor({ kind: 'totp', code: '000000' }).status === 401) wrong++;
+    h.clock.ms += 16 * MIN;
+    if (round === 1) assert.equal(h.store.verifyFactor({ kind: 'totp', code: h.code() }).ok, true);
+  }
+  assert.equal(wrong, 20);
+  const r = await h.totp(h.ask(), h.code());
+  assert.equal(r.status, 429);
+  assert.match(r.json.error, /last 24 hours; use a passkey/);
+  h.clock.ms = start + 24 * 60 * MIN + 1;
+  assert.equal((await h.totp(h.ask(), h.code())).status, 200);
+  // The owner hears of the twentieth, and the reset ends this limit too.
+  h.store.resetLockout();
+  for (let i = 0; i < 20; i++) {
+    await h.totp(h.ask(), '000000');
+    h.clock.ms += 6 * MIN;
+  }
+  assert.match(alerts.at(-1).texts.en, /codes from the app are refused for up to 24 hours/);
+  h.store.resetLockout();
+  assert.equal((await h.totp(h.ask(), h.code())).status, 200);
 });

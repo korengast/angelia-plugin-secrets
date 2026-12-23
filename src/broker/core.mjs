@@ -508,7 +508,7 @@ export class BrokerCore {
   }
 
   /** @param {Record<string, any>} opts0 */
-  emitNotice({ type = 'notice', text, approvalId, reply }) {
+  emitNotice({ type = 'notice', text, texts, approvalId, reply }) {
     if (!text) return;
     const item = {
       id: randomBytes(8).toString('hex'),
@@ -518,7 +518,7 @@ export class BrokerCore {
       ...(approvalId ? { approvalId } : {}),
     };
     // For the daemon only: the notice script and the admin list have the text.
-    const daemonItem = reply ? { ...item, reply } : item;
+    const daemonItem = { ...item, ...(texts ? { texts } : {}), ...(reply ? { reply } : {}) };
     this.#notices.push(item);
     if (this.#notices.length > MAX_NOTICE_QUEUE) {
       this.#notices.shift();
