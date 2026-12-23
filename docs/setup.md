@@ -14,16 +14,14 @@ Your agent asks to sign in to a website. You say yes in your chat. The agent nev
 In a terminal of your own, not in an agent. On a Mac:
 
 ```
-git clone <the repository> ~/angelia-plugin-secrets && node ~/angelia-plugin-secrets/bin/angelia-secrets-setup.mjs
+git clone https://github.com/korengast/angelia-plugin-secrets ~/angelia-plugin-secrets && node ~/angelia-plugin-secrets/bin/angelia-secrets-setup.mjs
 ```
 
 On a server, as root (`sudo -i`):
 
 ```
-umask 022 && git clone <the repository> /opt/src/angelia-plugin-secrets && node /opt/src/angelia-plugin-secrets/bin/angelia-secrets-setup.mjs
+umask 022 && git clone https://github.com/korengast/angelia-plugin-secrets /opt/src/angelia-plugin-secrets && node /opt/src/angelia-plugin-secrets/bin/angelia-secrets-setup.mjs
 ```
-
-When the package is on npm, this is `npx -y angelia-plugin-secrets setup`, with `sudo` on a server.
 
 The setup checks the computer and tests that your phone gets a page. It asks which chat is yours, which profiles may log in, and where your passwords are. Then it shows what it will do and asks `Go?`. If something fails, or you press Ctrl-C, it puts everything back.
 

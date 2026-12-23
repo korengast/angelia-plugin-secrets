@@ -248,7 +248,7 @@ The broker clears `LISTEN_PID`/`LISTEN_FDS`/`LISTEN_FDNAMES` from its environmen
 
 `sudo deploy/install-broker.sh` installs the broker on Linux. On macOS it exits with an error (Mode A needs no installer).
 
-Clone the release **as root** (for example `sudo git clone … /opt/src/angelia-plugin-secrets`) and run the installer from there. As root, the installer refuses a source tree or installer that is not root-owned on a root-owned path: an agent turn running as the angelia user could otherwise edit the checkout before you run `sudo`.
+Clone the release **as root** (for example `sudo git clone https://github.com/korengast/angelia-plugin-secrets /opt/src/angelia-plugin-secrets`) and run the installer from there. As root, the installer refuses a source tree or installer that is not root-owned on a root-owned path: an agent turn running as the angelia user could otherwise edit the checkout before you run `sudo`.
 
 The installer, run as root:
 

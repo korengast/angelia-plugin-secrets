@@ -22,11 +22,11 @@ cd /root && curl -fsSLO https://dl.google.com/linux/direct/google-chrome-stable_
 apt-get install -y python3-venv && apt-get install -y --no-install-recommends ./google-chrome-stable_current_amd64.deb &&
 npm install -g --ignore-scripts --prefix /usr angelia-gateway &&
 install -D -m 640 -o root -g angelia /home/angelia/.angelia/workspace/routing.yaml /etc/angelia/routing.yaml &&
-git clone <the repository> /opt/src/angelia-plugin-secrets &&
+git clone https://github.com/korengast/angelia-plugin-secrets /opt/src/angelia-plugin-secrets &&
 /opt/src/angelia-plugin-secrets/deploy/install-broker.sh --login-browser --daemon --enable
 ```
 
-The repository is private: see "Access to the repository" below. *Check:* the installer says that the sandbox is on, DNS works, and the network and memory rules are in force. If not, it names the problem in one line. In the log of `angelia-secrets`, `serve config denied` is normal until step 4: the service may not use Tailscale before that.
+*Check:* the installer says that the sandbox is on, DNS works, and the network and memory rules are in force. If not, it names the problem in one line. In the log of `angelia-secrets`, `serve config denied` is normal until step 4: the service may not use Tailscale before that.
 
 *An older policy:* the installer never changes a policy that is there. When it has the old vault (`backend: local-aes`), the installer ends with a `NOTE:` that says what to add. Website logins need `backend: kdbx`. That is a new, empty vault next to the old one.
 
@@ -166,8 +166,6 @@ Other commands: `angelia-secrets match <address>` (which entries fit), `angelia-
 **A change of the table:** edit it as root, then `angelia-daemon run angelia accept && systemctl restart angelia` (this ends the turns that run).
 
 **A change of the server's DNS or addresses:** run the installer of step 1 again.
-
-**Access to the repository.** Run `ssh-keygen -t ed25519 -f /root/.ssh/id_ed25519`, add the `.pub` file to the repository on GitHub as a deploy key (read only), and use the `git@github.com:...` address.
 
 **Update** (it ends the turns that run; then do check 2 again):
 
