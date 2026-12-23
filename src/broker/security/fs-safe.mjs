@@ -478,7 +478,9 @@ function readLock(lockPath) {
   return { st, parsed, id: lockId(st, bytes) };
 }
 
-const lockId = (st, bytes) => createHash('sha256').update(`${st.dev}:${st.ino}:${st.mtimeMs}:`).update(bytes).digest('hex').slice(0, 16);
+// With its random text a lock is itself, and its time does not count: a network disk can change that later. A lock that is
+// not written yet, or is of an older version, has only its time to tell it from the next one at the same place.
+const lockId = (st, bytes) => createHash('sha256').update(`${st.dev}:${st.ino}:${/"nonce":"[0-9a-f]{16}"\}\n$/.test(bytes.toString('latin1')) ? '' : st.mtimeMs}:`).update(bytes).digest('hex').slice(0, 16);
 
 function isLockStale({ st, parsed }, staleMs) {
   const nowMs = Date.now();

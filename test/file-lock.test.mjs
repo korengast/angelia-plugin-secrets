@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { readdirSync, writeFileSync } from 'node:fs';
+import { readdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { acquireFileLock, claimPathOf } from '../src/broker/security/fs-safe.mjs';
 import { makeTempDir } from './helpers/index.mjs';
@@ -49,6 +49,20 @@ test('many processes that find a dead lock at the same moment never hold it toge
   assert.deepEqual(said, said.map(() => 'ready\nboth 0\n'));
   // Nothing of a takeover stays behind.
   assert.deepEqual(readdirSync(dir).filter((n) => n !== 'vault.lock'), []);
+});
+
+test('a disk that changes the time of the file later does not keep the lock', async (t) => {
+  const dir = makeTempDir(t);
+  const lock = join(dir, 'vault.lock');
+  const held = await acquireFileLock(lock);
+  utimesSync(lock, new Date(), new Date(Date.now() - 1500));
+  held.release();
+  assert.deepEqual(readdirSync(dir), []);
+  // Without its random text, an empty lock is told from the next one by its time.
+  writeFileSync(lock, '', { mode: 0o600 });
+  const before = claimPathOf(lock, 0);
+  utimesSync(lock, new Date(), new Date(Date.now() - 1500));
+  assert.notEqual(claimPathOf(lock, 0), before);
 });
 
 test('a takeover that died half way does not lock the vault for good, and one that runs is left alone', async (t) => {
