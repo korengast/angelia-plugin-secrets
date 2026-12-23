@@ -121,7 +121,7 @@ session: ws+unix:/run/angelia-secrets/login-session.sock:/session/<id>
 ends: in 30 minutes, or with: angelia-secrets close all
 ```
 
-If the first line is `ok: the login box is gone...`, the agent has to look at the page. A success field (below) makes this sure.
+If the first line is `ok: the login was typed and sent, and the login box is gone...`, the agent has to look at the page. A success field (below) makes this sure.
 
 The agent uses the address in Python Playwright. Install it one time, as root (the file names the version and a hash for each download):
 

@@ -436,7 +436,7 @@ esac
     const one = await cli(['login', 'Sample', page('two')]);
     const address = /^session: (\S+)$/m.exec(one)?.[1];
     if (!address) console.log(one, log('angelia.service'), log('angelia-secrets.service'), log(UNIT));
-    assert.match(one, /^ok: the login box is gone[^]*exit 0\n$/m);
+    assert.match(one, /^ok: the login was typed and sent, and the login box is gone[^]*exit 0\n$/m);
     assert.equal(arrived(), true);
     assert.match(await test(), /New page: .*\/v\/two\/login/);
     const PY = `
