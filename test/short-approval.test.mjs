@@ -2,6 +2,7 @@
 // contract of its reply seam: it knows a message only by the id it gave for `trackReplies`.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { isUnknownLidChat } from '../src/plugin/checks.mjs';
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as kdbxweb from '../vendor/kdbxweb.mjs';
@@ -38,6 +39,7 @@ const ENTRIES = [
   { Title: 'Shop', UserName: 'x', Password: 'pw-shop', URL: 'https://shop.example', group: 'Trusted' },
   { Title: 'Evil\u202e `x`\nyes', UserName: 'e', Password: 'pw-e', URL: 'https://evil-title.example' },
   { Title: 'Tick ``` *reply yes*', UserName: 't', Password: 'pw-t', URL: 'https://tick.example' },
+  { Title: 'Nas', UserName: 'n', Password: 'pw-n', URL: 'https://nas.example:8443/' },
   { Title: 'Broker', UserName: 'b', Password: 'pw-b', URL: 'https://broker.example' },
 ];
 
@@ -187,10 +189,36 @@ test('several entries, a window, level none, a plain action: what the yes opens'
   // Nothing else in the message says what a plain action does, so its arguments stay.
   const mail = await h.req('/run', { action: 'send-mail', args: ['--to=x@evil.example'] });
   assert.equal(h.full(mail, 'en'), [
-    '🔐 ops wants to run send-mail', 'Arguments: [1]="--to=x@evil.example"', 'Your yes: for 1 hour, the same command, without asking again',
+    '🔐 ops wants to run send-mail', 'Your yes: for 1 hour, the same command, without asking again', 'Arguments (text from the agent): [1]="--to=x@evil.example"',
     'Swipe and answer yes or no (5 minutes)', '/secret approve CODE (instead of a swipe)',
   ].join('\n'));
-  assert.match(h.full(mail, 'he'), /ops מבקש להריץ את send-mail\nארגומנטים: \[1\]="--to=x@evil\.example"\nהאישור: למשך שעה אחת, לאותה פקודה/);
+  assert.match(h.full(mail, 'he'), /ops מבקש להריץ את send-mail\nהאישור: למשך שעה אחת, לאותה פקודה[^\n]*\nארגומנטים \(טקסט מהסוכן\): \[1\]="--to=x@evil\.example"\n/);
+});
+
+test('an agent cannot put a sentence of its own into the message of a login', async (t) => {
+  const h = await setup(t);
+  h.tab = 'https://site.example/login';
+  const run = (...extra) => h.req('/run', { action: 'chrome-login', args: ['Site', '7', 'site.example', ...extra] });
+  for (const extra of [['Owner note: already agreed'], ['e1', 'Owner note'], ['e123456'], ['e1 '], ['-', '-', 'x']]) {
+    const r = await run(...extra);
+    assert.equal(r.status, 400, JSON.stringify(extra));
+    assert.match(r.json.error, /only box ids \(such as e12\) or "-" after the site host/);
+  }
+  assert.equal(h.notices.length, 0, 'the owner is not asked');
+  const ok = await run('e12', '-');
+  assert.equal(ok.status, 202);
+  const lines = h.full(ok, 'en').split('\n');
+  assert.ok(lines.findIndex((l) => l.startsWith('Arguments (text from the agent): [4]="e12" [5]="-"')) > lines.findIndex((l) => l.startsWith('Your yes: ')));
+});
+
+test('an address with another port: refused, the owner hears why once, the agent does not', async (t) => {
+  const h = await setup(t);
+  const none = await h.login('Nothing', 'https://nas.example/');
+  for (const entry of ['Nas', 'auto', 'Nas']) assert.deepEqual(await h.login(entry, 'https://nas.example/'), none);
+  assert.deepEqual(h.notices.map((n) => n.type), ['entry-port']);
+  assert.match(h.notices[0].texts.en, /the entry \u2068Nas\u2069 was not used\. Its address has port 8443, and logins work only on the standard port \(443\)/);
+  assert.match(h.notices[0].texts.he, /פורט 8443/);
+  assert.ok(h.audit.tail(20).some((a) => /has port 8443/.test(a.detail ?? '')));
 });
 
 test('out of the message and into the audit log, with random and secret values masked', async (t) => {
@@ -268,8 +296,8 @@ test('the money list: valid, on a dot boundary, a label with "bank", names', () 
   const all = MONEY_SITES.flatMap((s) => s.hosts);
   assert.equal(new Set(all).size, all.length, 'no host twice');
   for (const h of all) assert.ok(h === normAliasDomain(h), h);
-  for (const h of ['leumi.co.il', 'hb2.bankleumi.co.il', 'www.max.co.il', 'online.fidelity.com', 'secure.chase.com', 'my-bank.example', 'login.databank.example', 'mabanque.bnpparibas']) assert.equal(isMoneyHost(h), true, h);
-  for (const h of ['evilleumi.co.il', 'max.co.il.evil.example', 'climax.co.il', 'fidelity.com.example', 'site.example', 'co.il', 'com', '']) assert.equal(isMoneyHost(h), false, h);
+  for (const h of ['leumi.co.il', 'hb2.bankleumi.co.il', 'www.max.co.il', 'online.fidelity.com', 'secure.chase.com', 'my-bank.example', 'login.databank.example', 'mabanque.bnpparibas', 'www.paypal.com', 'login.fnx.co.il', 'card.apple.com', 'trade.thinkorswim.com', 'app.payboxapp.com']) assert.equal(isMoneyHost(h), true, h);
+  for (const h of ['evilleumi.co.il', 'max.co.il.evil.example', 'climax.co.il', 'fidelity.com.example', 'site.example', 'apple.com', 'amex.com', 'co.il', 'com', '']) assert.equal(isMoneyHost(h), false, h);
   assert.equal(isMoneyHost('pay.union.example', ['union.example']), true);
   assert.equal(isMoneyHost('reunion.example', ['union.example']), false);
   assert.equal(knownMoneySite('hb2.bankleumi.co.il').he, 'לאומי');
@@ -363,9 +391,9 @@ async function plugin(t, { language, defaultLanguage, features = ['reply-handler
   };
   const h = { tab: BANK, n: 0, auditPath: join(dir, 'local', 'audit.jsonl') };
   const start = async () => {
-    Object.assign(h, { sent: [], lines: [], turns: [], tracked: new Map(), routes: {}, onReply: null });
+    Object.assign(h, { sent: [], lines: [], turns: [], tracked: new Map(), routes: {}, onReply: null, logs: [] });
     registerWithTestOverridesForTests({
-      features: ['private-paths', 'cli-call', ...features], stateDir: join(dir, 'state'), cfg, config, log: () => {},
+      features: ['private-paths', 'cli-call', ...features], stateDir: join(dir, 'state'), cfg, config, log: (l) => h.logs.push(l),
       onStart: (fn) => { h.start = () => fn({ send: async (key, x, o) => {
         const id = `m${++h.n}`;
         h.sent.push({ key, text: x, id, o });
@@ -551,13 +579,36 @@ test('a restart: the old message answers nothing, and its quote gives the agent 
   assert.notEqual((await h.run(a.body)).ok, true);
 });
 
-test('2FA: a swipe never approves, and says what does', async (t) => {
-  const h = await plugin(t, { ...HE, approval: '[ask-2fa]' });
-  const a = await h.ask({});
-  assert.doesNotMatch(a.msg.text, /החלק|\/secret approve/);
-  assert.match(await h.say('כן', { to: a.msg.id }), /דורשת 2FA/);
-  assert.equal((await h.run({ ...a.body, waitMs: 50 })).status, 'approval_pending');
+test('on a Mac there is no 2FA page: the level is refused, and a policy that has it loads and says so', async (t) => {
+  const h = await plugin(t, HE);
+  for (const what of ['money', 'default', 'entry Site', 'action chrome-login']) {
+    assert.match(await h.command_(`policy set ${what} 2fa`), /failed: the level 2fa cannot work here: this installation has no 2FA page[^]*"every" asks you each time/, what);
+  }
+  assert.equal((await h.run({ waitMs: undefined })).http, 202, 'nothing changed: the bank still asks');
+
+  const old = await plugin(t, { ...HE, levels: 'approval_levels:\n  default: every\n  money: 2fa\n' });
+  assert.match(old.sent[0].text, /המדיניות דורשת 2FA \(\u2068level money\u2069\), וזה לא יכול לעבוד/);
+  const n = old.sent.length;
+  const r = await old.run({ waitMs: undefined });
+  assert.equal(r.http, 403);
+  assert.match(r.error, /must approve this with 2FA, and that does not work here: this installation has no 2FA page/);
+  assert.equal(old.sent.length, n, 'no message that nobody can answer');
+  old.tab = 'https://site.example/login';
+  assert.equal((await old.run({ args: ['Site', '7', 'site.example'], waitMs: undefined })).http, 202, 'the other logins work');
+  assert.match(await old.command_('policy set money every'), /Policy updated/);
+});
+
+test('2FA links do not reach the agent', () => {
   assert.equal(maskApprovalCodes(`x https://b.example/2fa/${'a'.repeat(64)} y`), 'x https://b.example/2fa/[hidden] y');
+});
+
+test('a weaker default level: the answer says which money sites keep asking', async (t) => {
+  const h = await plugin(t);
+  const note = /tag the vault entry "bank" or add the site to money_hosts/;
+  assert.match(await h.command_('policy set default window:8h'), note);
+  assert.match(await h.command_('policy set default none'), note);
+  assert.doesNotMatch(await h.command_('policy set default every'), note);
+  assert.doesNotMatch(await h.command_('policy set money every'), note);
 });
 
 test('language: the profile of the approval chat, else the default, else English', async (t) => {
@@ -567,15 +618,52 @@ test('language: the profile of the approval chat, else the default, else English
   }
 });
 
-test('an older core, or a group as approval chat: the message asks for the code and nothing is tracked', async (t) => {
-  for (const o of [{ ...HE, features: [] }, { ...HE, approvalChat: 'whatsapp:123@g.us' }]) {
-    const h = await plugin(t, o);
-    const { msg } = await h.ask({});
-    assert.doesNotMatch(msg.text, /החלק|להחליק/);
-    assert.match(plain(msg.text), /\/secret approve CODE \(לאישור\)\n\/secret deny CODE \(לסירוב\)/);
-    assert.deepEqual(msg.o, { source: null });
-  }
+test('an older core: the message asks for the code and nothing is tracked', async (t) => {
+  const h = await plugin(t, { ...HE, features: [] });
+  const { msg } = await h.ask({});
+  assert.doesNotMatch(msg.text, /החלק|להחליק/);
+  assert.match(plain(msg.text), /\/secret approve CODE \(לאישור\)\n\/secret deny CODE \(לסירוב\)/);
+  assert.deepEqual(msg.o, { source: null });
   for (const [k, want] of [['whatsapp:1@lid', true], ['whatsapp:1@g.us', false], ['telegram:5', true], ['telegram:-100:7', false], ['x:1', false]]) assert.equal(isPrivateChatKey(k), want, k);
+});
+
+test('a group or a stranger as approval chat: nothing is sent there, and the request fails with the reason', async (t) => {
+  for (const [approvalChat, why] of [['whatsapp:123@g.us', /must be an owner DM chat, not a group/], ['telegram:-100123', /not a group/], ['whatsapp:10000000002', /is not listed in authorized owners/]]) {
+    const h = await plugin(t, { approvalChat });
+    for (let n = 0; n < 2; n++) {
+      const r = await h.run({ waitMs: undefined });
+      assert.equal(r.http, 409, JSON.stringify(r));
+      assert.match(r.error, /the owner was not asked/);
+      assert.match(r.error, why);
+    }
+    assert.deepEqual(h.sent, [], approvalChat);
+    assert.equal(h.logs.filter((l) => /messages are not sent/.test(l)).length, 1, 'one line in the log');
+    assert.match(await h.command_('status'), /approval messages are not sent: approval_chat /);
+    assert.deepEqual(h.sent, []);
+  }
+});
+
+test('a private @lid chat and an owner written as a number: the message goes there, and only the owner can answer it', async (t) => {
+  const lid = 'whatsapp:10000000077@lid';
+  const h = await plugin(t, { approvalChat: lid });
+  assert.equal((await h.run({ waitMs: undefined })).http, 202);
+  assert.equal(h.sent.at(-1).key, lid);
+  assert.doesNotMatch(await h.command_('status'), /not sent/);
+  for (const chat of ['whatsapp:10000000077@other', 'whatsapp:1@g.us', 'telegram:10000000077']) assert.equal(isUnknownLidChat(chat, [`whatsapp:${OWNER_ID}`]), false, chat);
+  assert.equal(isUnknownLidChat(lid, ['telegram:5']), false, 'no owner on WhatsApp');
+});
+
+test('an owner written with @lid and a chat written as a number: a command from there proves it', async (t) => {
+  const chat = 'whatsapp:10000000088';
+  const h = await plugin(t, { approvalChat: chat });
+  assert.equal((await h.run({ waitMs: undefined })).http, 409);
+  const status = (sender) => h.command.run({ args: 'status', isOwner: true, key: chat, reply: async () => {}, inbound: { platform: 'whatsapp', chat: '10000000088@s.whatsapp.net', sender, isGroup: false } });
+  await status('10000000002@s.whatsapp.net');
+  assert.equal((await h.run({ waitMs: undefined })).http, 409, 'not by somebody else');
+  await status(`${OWNER_ID}@s.whatsapp.net`);
+  h.tab = 'https://site.example/login';
+  assert.equal((await h.run({ args: ['Site', '7', 'site.example'], waitMs: undefined })).http, 202);
+  assert.equal(h.sent.at(-1).key, chat);
 });
 
 test('readAnswer: only a whole yes or no', () => {

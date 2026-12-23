@@ -379,7 +379,8 @@ test('the parts and the shapes of JSON are counted in its bytes', () => {
     if (shapes) assert.equal(isTooCostlyJson(bytes, parts, shapes - 1), true, json);
   }
   const names = (/** @type {number} */ n) => Buffer.from(`{${Array.from({ length: n }, (_, i) => `"n${i}":1`).join(',')}}`);
-  assert.deepEqual([isTooCostlyJson(names(MAX_JSON_SHAPES)), isTooCostlyJson(names(MAX_JSON_SHAPES + 1))], [false, true]);
+  // Two of 20,000 names share a 32-bit hash in one run of twenty, so not exactly one more.
+  assert.deepEqual([isTooCostlyJson(names(MAX_JSON_SHAPES)), isTooCostlyJson(names(MAX_JSON_SHAPES + 20))], [false, true]);
   assert.deepEqual([isTooCostlyJson(Buffer.from(`[${'1,'.repeat(MAX_JSON_PARTS - 1)}1]`)), isTooCostlyJson(Buffer.from(`[${'1,'.repeat(MAX_JSON_PARTS)}1]`))], [false, true]);
 });
 

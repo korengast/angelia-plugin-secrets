@@ -7,6 +7,7 @@
 // and removal of an action.
 
 import { isDeepStrictEqual } from 'node:util';
+import { TWO_FACTOR_OFF } from './approval-text.mjs';
 import { parseApprovalLevel } from './entry-select.mjs';
 import { pageCheckState } from './login-script.mjs';
 import { parseYamlLite } from './yaml-lite.mjs';
@@ -265,6 +266,32 @@ export function vaultCoreChanged(curV0, nxtV0) {
     (curV.sync?.credentials_path ?? null) !== (nxtV.sync?.credentials_path ?? null) ||
     (curV.sync?.scope ?? 'drive.file') !== (nxtV.sync?.scope ?? 'drive.file')
   );
+}
+
+/** Where the owner's levels say 2fa, as words for the owner. */
+export function twoFactorLevels(policy) {
+  const lv = policy.approval_levels;
+  if (!lv) return [];
+  const is = ([, v]) => v.level === '2fa';
+  return [
+    ...['default', 'money'].filter((k) => lv[k].level === '2fa').map((k) => `level ${k}`),
+    ...Object.entries(lv.actions).filter(is).map(([k]) => `level of action ${k}`),
+    ...Object.entries(lv.entries).filter(is).map(([k]) => `level of entry ${k}`),
+    ...Object.entries(lv.groups).filter(is).map(([k]) => `level of group ${k}`),
+  ];
+}
+
+/** Everything in the policy that needs 2FA: the levels, and the actions with ask-2fa of their own. */
+export function twoFactorUses(policy) {
+  return [...twoFactorLevels(policy), ...Object.entries(policy.actions).filter(([, a]) => a.approval.includes('ask-2fa')).map(([k]) => `action ${k}`)];
+}
+
+/** For check-config: the policy needs 2FA and it cannot be answered, or its link opens on the server only. */
+export function twoFactorConfigProblem(policy, missing) {
+  const uses = twoFactorUses(policy);
+  if (uses.length === 0) return null;
+  const why = missing ? TWO_FACTOR_OFF[missing].en : policy.transport?.tailnet_origin ? null : 'transport.tailnet_origin is not set, so the link opens only on the server itself';
+  return why ? `the policy asks for 2FA (${uses.join(', ')}), but ${why}` : null;
 }
 
 /** Plain-text view for the owner: levels, actions with their gates, and profile grants. */

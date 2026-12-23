@@ -256,7 +256,7 @@ const FITS = [
   ['https://site.example', '', [], 'login.site.example', 'subdomain'],
   ['https://site.example', '', [], 'a.b.site.example', 'subdomain'],
   ['https://site.example', '', [], 'login.site.example.', 'subdomain'],
-  ['https://site.example:8443/x', '', [], 'login.site.example', 'subdomain'],
+  ['https://site.example:8443/x', '', [], 'login.site.example', null],
   ['https://login.site.example', '', [], 'site.example', null],
   ['https://mybank.example', '', [], 'evilmybank.example', null],
   ['https://mybank.example', '', [], 'mybank.example.evil.example', null],
@@ -298,6 +298,14 @@ const FITS = [
   ['https://www.mybank.example', '', ['mybank-login.example'], 'evilmybank-login.example', null],
   ['https://www.mybank.example', '', [], 'login.mybank-login.example', null],
   ['', '', ['mycard.example'], 'www.mycard.example', 'alias'],
+  // Another port is another service on that host. A host that the owner names on its own still fits.
+  ['https://nas.example.com:8443/', '', [], 'nas.example.com', null],
+  ['https://example.com:8443', '', [], 'login.example.com', null],
+  ['example.com:80', '', [], 'example.com', null],
+  ['https://example.com:443/', '', [], 'example.com', 'own'],
+  ['https://example.com:/', '', [], 'example.com', 'own'],
+  ['https://nas.example.com:8443/', 'nas.example.com', [], 'nas.example.com', 'own'],
+  ['https://nas.example.com:8443/', 'nas.example.com:8443', [], 'nas.example.com', null],
 ];
 
 test('host rules: one table for the broker and chrome_login.py', (t) => {
@@ -629,6 +637,13 @@ test('setup without --policy changes the policy that the plugin setup made', (t)
   assert.equal(older(), true, 'a policy at the older place still works');
 });
 
+test('the policy sample in the README can log in on a subdomain, as its text says', () => {
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  const sample = /```yaml\n(actions:\n  chrome-login:[^]*?)```/.exec(readme)[1].replace(/<[^>]*sha256[^>]*>/g, 'a'.repeat(64));
+  const p = parseAndValidatePolicy(`version: 1\nowners: ["whatsapp:1"]\nvault: {backend: kdbx, path: /x/v.kdbx, unlock: sealed}\n${sample}profiles: {}\n`, OPTS);
+  for (const a of ['chrome-login', 'chrome-totp']) assert.ok(p.actions[a].secrets.includes('$ENTRY#AngeliaAliases?'), a);
+});
+
 test('chrome_login.py without the aliases ref (no host_arg) fits only exact hosts; setup names a second such action', (t) => {
   const dir = makeTempDir(t);
   const script = join(dir, 'chrome_login.py');
@@ -644,6 +659,7 @@ test('chrome_login.py without the aliases ref (no host_arg) fits only exact host
   };
   assert.equal(code('site.example'), 'entry_has_no_password');
   assert.equal(code('login.site.example'), 'host_not_allowed_for_entry');
+  assert.equal(code('site.example', { '$ENTRY#URL': 'https://site.example:8443' }), 'entry_port_not_supported');
   assert.equal(code('login.site.example', { '$ENTRY#AngeliaAliases?': '' }), 'entry_has_no_password');
 
   const old = '#!/usr/bin/python3 -I\n';

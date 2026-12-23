@@ -4,8 +4,13 @@
 // memory, which request each id stands for, and reads the answer. It decides nothing: a clear answer of an
 // owner becomes the same /owner/approve request as the typed code. The code never leaves the daemon.
 
-const MAX_TRACKED = 400; // message ids; a long message has several
-const KEEP_MS = 24 * 3_600_000; // as long as the core keeps an id, so a late answer gets a clear line
+import { timeLeft } from '../broker/approval-text.mjs';
+
+// More than the core keeps (500 ids in a chat for 24 hours, and 48 hours until it forgets them), so each reply that
+// it passes on is still known here: a late "yes" gets a clear line and never becomes a message to the agent.
+const MAX_TRACKED = 2000; // message ids; a long message has several
+const KEEP_MS = 49 * 3_600_000;
+
 const LINES = {
   en: {
     approved: (s) => `Approved: ${s}`,
@@ -45,18 +50,20 @@ export function isPrivateChatKey(key) {
   return key.startsWith('telegram:') && !key.startsWith('telegram:-');
 }
 
-/** The message in the chat's language, with the swipe line or with the code only. */
-export function noticeText(notice, { lang, swipe }) {
+/** The message in the chat's language, with the swipe line or with the code only, and with the time that is left now. */
+export function noticeText(notice, { lang, swipe, now = Date.now() }) {
   const t = notice.reply?.texts?.[lang] ?? notice.reply?.texts?.en;
   if (typeof t?.body !== 'string') return notice.text;
-  return [t.body, (swipe && t.swipe) || t.code].filter(Boolean).join('\n');
+  const end = (swipe && t.swipe) || t.code || '';
+  const left = Number(notice.reply.expiresAt) - now;
+  return [t.body, t.time && left > 0 ? end.replace(`(${t.time})`, () => `(${timeLeft(left, lang)})`) : end].filter(Boolean).join('\n');
 }
 
-/** Codes of approval messages, as a quote brings them into an agent's turn. */
+/** Codes and 2FA links of approval messages, as a quote brings them into an agent's turn. */
 export function maskApprovalCodes(text) {
   return text
     .replace(/(\/secret\s+(?:approve|deny)\s+)[A-Z2-7]{4}(?:-[A-Z2-7]{4}){3}/g, '$1[hidden]')
-    .replace(/(\/2fa\/|2fa-token:)[0-9a-f]{64}/g, '$1[hidden]');
+    .replace(/(\/2fa\/(?:enroll\/)?|2fa-token:)[0-9a-f]{64}/g, '$1[hidden]');
 }
 
 /** { yes, choice } or null. Only the whole message counts: "yes, but ..." is not a yes. */

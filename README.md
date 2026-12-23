@@ -22,7 +22,7 @@ Secrets broker and plugin for Angelia.
   - `set <name> [--notes <text>] [--stdin]`, `field <entry> <field> <value>` (a login field of an entry, see [Login browser on Linux](#login-browser-on-linux)), `delete <name>`, `unlock [--create] [--stdin]` (a vault file that is missing is an error; only `--create` makes a new, empty vault)
   - `drop set <name> [--via <localhost|tailscale|cloudflared>] [--ttl <sec>]`, `drop unlock [--via <localhost|tailscale>]`, `drop once <action> [--secret-name <name>] [--via <...>] [-- <args...>]`, `drop list`, `drop cancel <id|all>`
   - `export-env <target>`, `export-angelia-env --dest <path> --keys <k1,k2> [--owner <user>]`
-  - `2fa status`, `2fa enroll-totp [--label <label>] [--stdin]`, `2fa enroll-passkey [--label <label>] [--origin <url>] [--rp-id <host>]`, `2fa reset-lockout`
+  - `2fa status`, `2fa enroll-totp [--label <label>] [--stdin]`, `2fa enroll-passkey [--label <label>] [--origin <url>] [--rp-id <host>] [--stdin]` (waits for the new passkey and asks you to confirm its id), `2fa reset-lockout`
   - `audit [--limit <n>]`, `audit-prune [--keep <n>] [--offline --local-dir <dir>]` (defaults to `--keep 4`; sequence numbers persist monotonically across prunes; offline commands must run stopped and as the state-dir owner)
   Secret input is read only via `--stdin` or interactive `/dev/tty` prompts (argv secret flags are rejected).
 - `src/plugin/index.mjs`: Angelia host plugin wiring `/secret` (`status|list [prefix]|set [login]|once|unlock|sync|approve|deny|lock|delete|cancel|policy|pages`), `/plugins/secrets/*` routes, daemon-side `claude-login` / `gh-login` consumers (`src/plugin/claude-login.mjs`), sync status snapshots, config checks, runtime Mode A (`mode: "local"`) enforcement, and out-of-band notice delivery. Plugin config keys (`plugins.secrets.config`): `mode` (`"broker"` | `"local"`), `agent_socket`, `socket_timeout_ms`, `approval_chat`, `owners`, `broker_group`, `agent_group`, `runner_group`, `policy_path`, `local_dir`, `unlock`, `claude_login_tmux_target`, `tmux_socket`, `tmux_bin`, `tmux_bracketed_paste`, `tmux_send_enter`, `skip_tmux_pane_precheck`, `gh_git_protocol`, `gh_bin`.
@@ -66,7 +66,7 @@ Key fields in `policy.yaml`:
   - `agent_group`: Shared Unix group permitted to connect to `agent.sock` (default `angelia`).
   - `turn_origin_socket`: turns on chat and owner-turn verification. The broker does not connect to this path: it asks the daemon over the daemon's own verified `agent.sock` connection (see "Turn-origin relay"). Keep it equal to routing.yaml `turn_origin.socket.path`, which the plugin needs.
   - `daemon_systemd_unit` (Linux): Daemon service identifier for process identity verification across all `/daemon/*` and `/owner/*` routes (`/daemon/notices`, `/daemon/drop-claim`, `/daemon/origin/poll`, `/daemon/origin/answer`, `/owner/list`, `/owner/lock`, `/owner/approve`, `/owner/delete`, `/owner/sync`, `/owner/drop/create`, `/owner/drop/cancel`). The old `daemon_launchd_label` key is refused: macOS runs Mode A.
-  - `tailnet_origin`, `rp_id`, `tailnet_2fa_port`: WebAuthn origin, relying-party ID, and loopback port (`127.0.0.1`) for `ask-2fa` and passkey enrollment (`https:` or `http://localhost`).
+  - `tailnet_origin`, `rp_id`, `tailnet_2fa_port`: WebAuthn origin, relying-party ID, and loopback port (`127.0.0.1`) for `ask-2fa` and passkey enrollment (`https:` or `http://localhost`). See [2FA](#2fa-linux).
   - `notice_script`: Pinned `{ path, sha256 }` executable invoked on owner notices. The broker writes one JSON object per line to stdin: `{ id, ts, type, text, approvalId? }`.
 
 If `transport.notice_script` is omitted while `daemon_systemd_unit` is configured, notices are buffered on the broker and polled/acked non-lossily by the plugin via `POST /daemon/notices` (restricted to the daemon process) and delivered to the owner DM `approval_chat` (or `defaults.handoff`).
@@ -90,7 +90,7 @@ actions:
     entry_arg: 0
     tab_arg: 1
     host_arg: 2
-    secrets: ["$ENTRY#UserName?", "$ENTRY#Password", "$ENTRY#URL", "$ENTRY#AngeliaPage?"]
+    secrets: ["$ENTRY#UserName?", "$ENTRY#Password", "$ENTRY#URL", "$ENTRY#AngeliaPage?", "$ENTRY#AngeliaAliases?"]
     inject: stdin
     allow_args: ["[^\\x00-\\x1f#]{1,128}"]
     approval: [ask]
@@ -100,7 +100,7 @@ actions:
     entry_arg: 0
     tab_arg: 1
     host_arg: 2
-    secrets: ["$ENTRY#URL", "$ENTRY#AngeliaPage?", "$ENTRY#otp?", "$ENTRY#TimeOtp-Secret-Base32?", "$ENTRY#TimeOtp-Length?", "$ENTRY#TimeOtp-Period?", "$ENTRY#TimeOtp-Algorithm?"]
+    secrets: ["$ENTRY#URL", "$ENTRY#AngeliaPage?", "$ENTRY#AngeliaAliases?", "$ENTRY#otp?", "$ENTRY#TimeOtp-Secret-Base32?", "$ENTRY#TimeOtp-Length?", "$ENTRY#TimeOtp-Period?", "$ENTRY#TimeOtp-Algorithm?"]
     inject: stdin
     allow_args: ["[^\\x00-\\x1f#]{1,128}"]
     approval: [ask]
@@ -146,13 +146,14 @@ Swipe and answer yes or no (5 minutes)
 /secret approve ABCD-EFGH-IJKL-MNOP (instead of a swipe)
 ```
 
-- **What it says:** which profile asks, the site, the entry, the page, what the yes opens and for how long, and when the request ends. The site name comes from the host of the page, never from the vault entry. The user name shows only when several entries have that title.
-- **One warning line**, only when there is a reason: a new page (full host and path); another host in the path, a parameter or the part after `#` (also encoded, or without `https://`), by name; the number of parameters not shown; the part after `#`; an old login script that does not check the page; a bank site at a weaker level that you set. On macOS a random-looking part of an address shows as `[random text, N characters]`. Text from the vault or an address is on one line, between isolates, and an address is in a code span.
-- **Arguments.** Those that the message shows in another form (entry, tab, host, address) are left out. Any other argument stays: for a plain action they are the only description of what you approve.
+- **What it says:** which profile asks, the site, the entry, the page, what the yes opens and for how long, and the time that is left when the message goes out. The site name comes from the host of the page, never from the vault entry. The user name shows only when several entries have that title.
+- **One warning line**, only when there is a reason: a new page (full host and path); another host in the path, a parameter or the part after `#` (also percent-encoded, or without `https://`), by name (a target in another code, such as base64, cannot be seen); the number of parameters not shown; the part after `#`; an old login script that does not check the page; a bank site at a weaker level that you set. On macOS a random-looking part of an address shows as `[random text, N characters]`. Text from the vault or an address is on one line, between isolates, and an address is in a code span.
+- **Arguments.** Those that the message shows in another form (entry, tab, host, address) are left out. Any other argument stays, below the lines of the broker and marked as text from the agent: for a plain action they are the only description of what you approve. After the site host, an action with `tab_arg` takes only box ids (`e12`) or `-`; the broker refuses the rest.
 - **In the audit log instead** (field `request` of the row with the verdict `approval_required`): all arguments, the page id, the approval id and the parameters. A random-looking value, a value under a name such as `token`, `code` or `password`, and a login inside an address are masked.
 - **Swipe to answer.** Reply to that message with `yes` or `no` (`כן` or `לא`); with a number (`yes 2`) when several entries fit. It counts only as a reply to the message itself, found by its id, from a configured owner, in the private approval chat, once, before the request ends. A plain "yes" without a swipe, a quote, a file, or any other text approves nothing. Every such reply of an owner gets one line and does not reach the agent; anyone else's reply is an ordinary message. A request at level `2fa` never takes a swipe. After a restart of Angelia, use the code. When the broker is slow, a line says that the answer is on its way, and one more line gives the result. When the result is not known, you can answer again: a request counts only once.
 - **What swipes need:** an Angelia newer than 0.4.48 (its plugin feature `reply-handler`), and the plugin on for the approval chat: `plugins.secrets` at the top of the routing table, with no `secrets: false` on that profile or route. If one is missing, the message asks for the code. `/secret status` and `angelia check-config` then say why in one line.
-- **The code** (`/secret approve <code>`, `/secret deny <code>`) always works. The message offers only the code when a swipe cannot work, when the approval chat is a group, and in the text for a `notice_script`. When a quoted approval message reaches an agent, the plugin cuts the code out, except in a message typed into a running turn.
+- **The code** (`/secret approve <code>`, `/secret deny <code>`) always works. The message offers only the code when a swipe cannot work, and in the text for a `notice_script`. When a quoted approval message reaches an agent, the plugin cuts the code out, except in a message typed into a running turn.
+- **Where it goes:** only to the direct chat of an owner (`approval_chat`, else `defaults.handoff`). To a group, or to a chat that is not in `owners`, the plugin sends nothing, and each request that needs a yes fails with the reason. `check-config` and `/secret status` say it too.
 - **Language:** `language` of the profile of the approval chat, else `defaults.language`, else English. English and Hebrew.
 
 ### Banks, credit cards and brokers
@@ -164,6 +165,24 @@ A login at such a site asks every time (level `money`), also when the entry has 
 - in `money_hosts`, a top-level list in the policy for sites that the list does not have: `money_hosts: [broker.example]`. `/secret policy show` lists them; a chat command cannot change them.
 
 A level that you give the entry or its group by name still wins. The message then says that this is a bank site with a weaker level. Without an `approval_levels` block these logins ask on each run too. `match` uses the same rule, so it only counts such entries.
+
+### 2FA (Linux)
+
+A request at level `2fa`, or of an action with `ask-2fa`, is answered on a page of the broker, with a passkey or a 6-digit code. The page says what the message says. It needs three things, in this order:
+
+1. **The page on your tailnet.** The broker serves it on `127.0.0.1:9443` (`tailnet_2fa_port`). As root: `tailscale serve --bg --https=9443 http://127.0.0.1:9443`. Never use `tailscale funnel` for this port: the broker looks, and while Funnel is on, or `tailscale serve status` does not answer, it asks and accepts nothing there.
+2. **Its address in the policy**, then `systemctl restart angelia-secrets`:
+
+```yaml
+transport:
+  tailnet_origin: https://box.example.ts.net:9443   # without it, the link opens only on the server itself
+  rp_id: box.example.ts.net
+```
+
+3. **One factor.** `angelia-secrets-admin 2fa enroll-passkey` prints a link for the device that gets the passkey, and waits. The page and the terminal then show the id of the new passkey, and it counts only after your `yes` in the terminal. Never paste that link into a chat. `2fa enroll-totp` is for an app with codes. You get a message in the chat for each new factor.
+
+- **Without a page or a factor, `2fa` is refused** when you set it from the chat and when `reload-policy` finds it new. A policy that has it already still loads: a message says so at each start, and these requests are refused with the reason. A Mac has no 2FA page: use `every`.
+- **Wrong answers.** Five in 15 minutes lock 2FA for 15 minutes, also over a restart. An unknown passkey counts only for its own request. After 20 wrong codes in 24 hours, codes are refused until the oldest one is a day old; a passkey still works. `angelia-secrets-admin 2fa reset-lockout` ends both.
 
 ## The exact login page
 
@@ -181,7 +200,7 @@ A host check alone is not enough: an agent can open another page on the right ho
 - **Policy keys:** `tab_arg: 1` (the argument with the tab id; needs `host_arg`) and `"$ENTRY#AngeliaPage?"` in `secrets`. They go together. The broker fills that value from the tab, never from the vault.
 - **Upgrade.** An old policy still loads and works. But an entry action that drives Chrome without `tab_arg` cannot check the page, so it now asks on every run, and the message says why. The broker decides this by the content of the pinned script, so a copy of `chrome_login.py` under another name counts too. This is best effort: it looks for the word "chrome", so it misses a script that starts another program without that word, and a script that only mentions Chrome also asks. If the script cannot be read or does not match its pin, it also asks. Run the setup command below once, then `/restart`. If the policy already has the Keychain names, the bare command is enough: `node scripts/setup-easy-login.mjs`. It updates every copy of `chrome_login.py`, whatever its name, and lists the actions. It names each replaced file and its backup. It leaves another script that drives Chrome as it is, and says so. A run that fails restores the files and deletes only its own backups.
 - **On Linux** the same rule, message and list serve the action `web-login`. There is no tab before the login, so the agent names the page address, and the login browser opens exactly that address. See [Login browser on Linux](#login-browser-on-linux). `tab_arg` actions are refused outside macOS.
-- **What it does not stop.** A site can keep the redirect target on its server and put only a random handle in the address (`login_challenge`, `state`). Then neither the message nor the page compare can show where the login goes. An agent that runs its own JavaScript in the tab can read a filled field, or change what an approved page contains (`history.pushState` can show an approved address over other content of that site). The site's own scripts can do the same. In Mode A, an agent shell without the sandbox can write `login-pages.json` before a restart, like the policy file. The message cannot tell you if a page is honest: say yes only to the page where you log in.
+- **What it does not stop.** A site can keep the redirect target on its server and put only a random handle in the address (`login_challenge`, `state`), or write the target in base64. Then neither the message nor the page compare can show where the login goes. An agent that runs its own JavaScript in the tab can read a filled field, or change what an approved page contains (`history.pushState` can show an approved address over other content of that site). The site's own scripts can do the same. In Mode A, an agent shell without the sandbox can write `login-pages.json` before a restart, like the policy file. The message cannot tell you if a page is honest: say yes only to the page where you log in.
 
 ## Easy logins on macOS
 
@@ -215,7 +234,7 @@ vault:
 
 **Which page hosts fit an entry.**
 
-- The entry URL's host (`www.` ignored) and its subdomains, https only: an entry for `example.com` also fits `login.example.com`, never `evilexample.com`. An entry for `login.example.com` does not fit `example.com`.
+- The entry URL's host (`www.` ignored) and its subdomains, https only: an entry for `example.com` also fits `login.example.com`, never `evilexample.com`. An entry for `login.example.com` does not fit `example.com`. Logins work only on port 443: an address with another port (`https://nas.example.com:8443`) fits no page, and the owner gets a message that says so.
 - No subdomains below a public suffix (`co.il`, `co.kr`) or a shared host where anybody can get a name (`github.io`, `wordpress.com`, `zendesk.com`, `*.amazonaws.com`, and so on). There an entry fits only its exact host; add a login page such as `app.netlify.com` as a host alias. The rules are the full Public Suffix List (ICANN and private; `vendor/public-suffixes.txt`, MPL-2.0, version in the file) plus a short hand list in `src/broker/entry-select.mjs` and `chrome_login.py`. Update the list with `node scripts/build-public-suffixes.mjs`, then run the setup again.
 - When the list is missing or damaged, no entry fits a subdomain, only its exact hosts; `check-config` and the log say so. A `chrome_login.py` copied by hand has no list inside, so it does the same: let the setup command install it.
 - **Level `none` runs without asking only on the entry's own exact host** (URL host or `AngeliaHosts`). On a subdomain or an alias host it asks once per page host and then keeps that approval for 8 hours (`window:8h`), whatever the default level is.

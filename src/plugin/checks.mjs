@@ -2,6 +2,7 @@ import { publicSuffixProblem } from '../broker/entry-select.mjs';
 import { existsSync, lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { twoFactorConfigProblem } from '../broker/policy-edit.mjs';
 import { isListedOwnerId, loadPolicy } from '../broker/policy.mjs';
 import { pageCheckState } from '../broker/login-script.mjs';
 import { isInsidePath } from '../broker/security/fs-safe.mjs';
@@ -270,7 +271,26 @@ export function findScopedSecretsConfigIssues(cfg) {
 }
 
 /**
- * Only for the warning below, never to authorize: is this chat of somebody in `owners`? WhatsApp writes a chat as
+ * Why no approval message may go to this chat, or null: it names entries, sites and codes, and only an owner can
+ * answer it. The end of a sentence that begins with "approval_chat". For check-config and for each send.
+ */
+export function approvalChatProblem(chat, owners) {
+  if (typeof chat !== 'string' || !/^(whatsapp|telegram):\S+$/.test(chat)) return 'is not set to a chat (whatsapp:... or telegram:...)';
+  if (chat.includes('@g.us') || chat.includes('@broadcast') || chat.startsWith('telegram:-')) return 'must be an owner DM chat, not a group or broadcast chat';
+  return isOwnersChat(owners, chat) ? null : 'is not listed in authorized owners';
+}
+
+/**
+ * WhatsApp has two ids for one person, and a private @lid chat does not say whose number it is. So an owner written as
+ * a number may be right for it: messages go there, as the owner chose, and check-config asks to compare. It can only
+ * read a message; who may say yes is decided by the sender, elsewhere.
+ */
+export function isUnknownLidChat(chat, owners) {
+  return typeof chat === 'string' && /^whatsapp:\d+@lid$/.test(chat) && !isOwnersChat(owners, chat) && Array.isArray(owners) && owners.some((o) => /^whatsapp:\d+(?:@s\.whatsapp\.net)?$/.test(String(o)));
+}
+
+/**
+ * Only to choose where messages go, never to authorize an answer: is this chat of somebody in `owners`? WhatsApp writes a chat as
  * 123@lid, and Angelia names its sender 123, so an owner written as 123 is right for that chat.
  */
 function isOwnersChat(owners, chat) {
@@ -459,13 +479,16 @@ export async function checkSecretsConfig(cfg, stateDir, pluginConfig = {}, opts 
     issues.push('secrets plugin: turn_origin.owners (or plugin config owners) is empty; /secret DM commands will deny everyone');
   }
 
+  const no2fa = mode === 'local' && policy ? twoFactorConfigProblem(policy, 'page') : brokerSummary?.twoFactorProblem;
+  if (no2fa) issues.push(`secrets plugin: ${no2fa}`);
+
   const approvalChat = pluginConfig.approval_chat ?? cfg?.defaults?.handoff;
   if (typeof approvalChat !== 'string' || !/^(whatsapp|telegram):\S+$/.test(approvalChat)) {
     issues.push('secrets plugin: set plugins.secrets.config.approval_chat or defaults.handoff so approval notices have a target chat');
-  } else if (approvalChat.endsWith('@g.us') || approvalChat.includes('@broadcast') || approvalChat.startsWith('telegram:-')) {
-    issues.push(`secrets plugin: approval_chat "${approvalChat}" must be an owner DM chat, not a group or broadcast chat`);
-  } else if (Array.isArray(owners) && owners.length > 0 && !isOwnersChat(owners, approvalChat)) {
-    issues.push(`secrets plugin: approval_chat "${approvalChat}" is not listed in authorized owners`);
+  } else {
+    const problem = approvalChatProblem(approvalChat, owners);
+    const end = isUnknownLidChat(approvalChat, owners) ? '. If it is not the owner\'s own direct chat, correct it: approval messages go there' : ', so approval messages are not sent';
+    if (problem) issues.push(`secrets plugin: approval_chat "${approvalChat}" ${problem}${end}`);
   }
 
   const originGroup = cfg?.turn_origin?.socket?.group;

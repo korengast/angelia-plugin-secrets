@@ -29,6 +29,12 @@ export function parseDropUrl(dropUrl) {
   };
 }
 
+/** For a BrokerCore in a test that only asks for 2FA: a page and an enrolled factor, both in name only. */
+export const fake2fa = () => ({ twoFactorStore: { hasEnrolledFactors: () => true, summary: () => ({}) }, auth2faServer: { baseUrl: 'http://127.0.0.1:9443' } });
+
+/** The `execFileFn` of a TunnelManager: `tailscale serve status` with this port open to the internet, or none. */
+export const fakeServeStatus = (funneled = null) => async () => ({ stdout: JSON.stringify({ AllowFunnel: funneled ? { [`box.example.ts.net:${funneled}`]: true } : {} }) });
+
 export function sha256Hex(data) {
   return createHash('sha256').update(data).digest('hex');
 }

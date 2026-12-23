@@ -1,8 +1,9 @@
 // The approval message, in English and Hebrew. The broker makes both, because it can run apart from the
 // daemon; the plugin picks the language of the approval chat. Text only: nothing here decides anything.
 //
-// Each language gives { body, swipe, code, subject }: the message is the body plus one of the two endings.
-// `swipe` is for a chat where a reply to this very message can answer; `code` works everywhere.
+// Each language gives { body, swipe, code, subject, time }: the message is the body plus one of the two endings.
+// `swipe` is for a chat where a reply to this very message can answer; `code` works everywhere. `time` is the
+// length in the endings: the plugin puts the time that is left in its place when it sends the message.
 
 import { knownMoneySite } from './entry-select.mjs';
 
@@ -25,6 +26,14 @@ function span(ms, he) {
   return he ? heCount(min, 'דקה אחת', 'שתי דקות', 'דקות') : enCount(min, 'minute');
 }
 
+/** The time that is left, in whole minutes, never more than there is (up to a few seconds for the way here). */
+export function timeLeft(ms, lang) {
+  const he = lang === 'he';
+  const min = Math.floor((ms + 5_000) / 60_000);
+  if (min < 1) return he ? 'פחות מדקה' : 'less than a minute';
+  return he ? heCount(min, 'דקה אחת', 'שתי דקות', 'דקות') : enCount(min, 'minute');
+}
+
 const EN = {
   site: (host) => knownMoneySite(host)?.en ?? iso(host),
   login: (p, site) => `${p} wants to log in to ${site}`,
@@ -37,6 +46,7 @@ const EN = {
   'set-create': (x, from) => `Request to make a new secret ${x} (from ${from})`,
   someEntry: 'a vault entry',
   args: 'Arguments',
+  agentArgs: 'Arguments (text from the agent)',
   entry: 'Entry',
   pick: (n) => `${n} entries fit. Which one?`,
   inGroup: (g) => ` in ${g}`,
@@ -80,6 +90,7 @@ const HE = {
   'set-create': (x, from) => `בקשה ליצור סוד חדש ${x} (מאת ${from})`,
   someEntry: 'רשומה מהכספת',
   args: 'ארגומנטים',
+  agentArgs: 'ארגומנטים (טקסט מהסוכן)',
   entry: 'רשומה',
   pick: (n) => `${n} רשומות מתאימות. איזו מהן?`,
   inGroup: (g) => ` בקבוצה ${g}`,
@@ -154,7 +165,6 @@ function render(lang, r) {
   const v = r.view ?? {};
   const head = headline(t, r);
   const lines = [`${he ? RTL : ''}🔐 ${head}`];
-  if (v.args?.length) lines.push(`${t.args}: ${v.args.map((a) => `[${a.n}]=${iso(JSON.stringify(a.text))}`).join(' ')}`);
   const entries = v.entries ?? [];
   const entryText = (e) => `${iso(e.title)}${e.user ? ` (${iso(e.user)})` : ''}${e.site ? `, ${iso(e.site)}` : ''}${e.group ? t.inGroup(iso(e.group)) : ''}`;
   if (entries.length === 1) lines.push(`${t.entry}: ${entryText(entries[0])}`);
@@ -187,7 +197,49 @@ function render(lang, r) {
     end.swipe = `${r.choices ? t.swipePick(time) : t.swipe(time)}\n${t.backup(approve)}`;
   }
   if (r.required.includes('owner-turn') && !r.satisfied.includes('owner-turn')) lines.push(t.ownerTurn);
-  return { body: lines.join('\n'), ...end, subject: head };
+  // Below every line of ours, so the text of an agent cannot stand in for one of them.
+  if (v.args?.length) lines.push(`${r.kind === 'action' ? t.agentArgs : t.args}: ${v.args.map((a) => `[${a.n}]=${iso(JSON.stringify(a.text))}`).join(' ')}`);
+  return { body: lines.join('\n'), ...end, subject: head, time };
+}
+
+// Messages to the owner that are no request: { text, texts } for emitNotice. `text` is the English one.
+const both = (en, he) => ({ text: en, texts: { en, he: `${RTL}${he}` } });
+
+const clean = (s) => iso(String(s).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?').replaceAll('`', "'").slice(0, 128));
+
+/** A login was refused for the port in the address of its vault entry. The agent gets only the common answer. */
+export function entryPortNotice({ title, port }) {
+  return both(`Secrets: the entry ${clean(title)} was not used. Its address has port ${port}, and logins work only on the standard port (443). If the login page is on the standard port, take the port out of the address in the entry.`,
+    `כספת: הרשומה ${clean(title)} לא שימשה. בכתובת שלה יש פורט ${port}, וכניסות עובדות רק בפורט הרגיל (443). אם עמוד הכניסה הוא בפורט הרגיל, מחק את הפורט מהכתובת שברשומה.`);
+}
+
+/** Why nobody can answer with 2FA here. */
+export const TWO_FACTOR_OFF = Object.freeze({
+  page: { en: 'this installation has no 2FA page (on a Mac there is none)', he: 'בהתקנה הזו אין עמוד 2FA (במק אין כזה)' },
+  factor: { en: 'no passkey and no authenticator app is enrolled (in a terminal: angelia-secrets-admin 2fa enroll-passkey, or enroll-totp)', he: `לא נרשם מפתח גישה (passkey) או אפליקציית קודים (במסוף: ${iso('angelia-secrets-admin 2fa enroll-passkey')} או ${iso('enroll-totp')})` },
+});
+
+/** At the start: the policy asks for 2FA in `uses`, and it cannot work. */
+export function twoFactorOffNotice({ uses, why }) {
+  return both(`Secrets: the policy asks for 2FA (${uses.map(clean).join(', ')}), and that cannot work: ${TWO_FACTOR_OFF[why].en}. Until you change this, each of these requests is refused.`,
+    `כספת: המדיניות דורשת 2FA (${uses.map(clean).join(', ')}), וזה לא יכול לעבוד: ${TWO_FACTOR_OFF[why].he}. עד שתשנה את זה, כל בקשה כזו נדחית.`);
+}
+
+/** A new passkey or authenticator app can approve from now on. */
+export function newFactorNotice({ passkey, label, id = '' }) {
+  const name = `${clean(label)}${id ? ` (id ${clean(id)})` : ''}`;
+  return both(`Secrets: a new ${passkey ? 'passkey' : 'authenticator app'} was added for 2FA: ${name}. It can approve requests from now on. If this was not you, send /secret lock and check the server.`,
+    `כספת: ${passkey ? 'נוסף מפתח גישה (passkey) חדש' : 'נוספה אפליקציית קודים חדשה'} ל-2FA: ${name}. מעכשיו אפשר לאשר איתו בקשות. אם זה לא אתה, שלח ${iso('/secret lock')} ובדוק את השרת.`);
+}
+
+/** 2FA stopped after wrong answers. `day`: only the codes of the app, for a day; else everything, for `minutes`. */
+export function twoFactorLockNotice({ day, minutes }) {
+  const cmd = 'angelia-secrets-admin 2fa reset-lockout';
+  return day
+    ? both(`Secrets: too many wrong 2FA codes in one day, so codes from the app are refused for up to 24 hours. A passkey still works. If this was not you, somebody has your 2FA links. To end it now, in a terminal: ${cmd}`,
+      `כספת: יותר מדי קודי 2FA שגויים ביום אחד, ולכן קודים מהאפליקציה נדחים עד 24 שעות. מפתח גישה (passkey) עדיין עובד. אם זה לא אתה, למישהו יש את קישורי ה-2FA שלך. לסיום מיידי, במסוף: ${iso(cmd)}`)
+    : both(`Secrets: too many wrong 2FA answers, so 2FA is locked for ${minutes} minutes. After that it works again by itself. If this was not you, somebody has your 2FA links. To end the lock now, in a terminal: ${cmd}`,
+      `כספת: יותר מדי תשובות 2FA שגויות, ולכן ה-2FA נעול ל-${minutes} דקות. אחר כך הוא חוזר לעבוד לבד. אם זה לא אתה, למישהו יש את קישורי ה-2FA שלך. לסיום הנעילה עכשיו, במסוף: ${iso(cmd)}`);
 }
 
 /** One text per language for a request. */

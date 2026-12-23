@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readJsonBody, sendHtmlBody, sendJsonBody } from '../../shared/http-transport.mjs';
+import { twoFactorLockNotice } from '../approval-text.mjs';
 import { logMetadataOnly } from '../security/fs-safe.mjs';
 
 const MAX_VERIFY_BODY_BYTES = 16 * 1024;
@@ -55,20 +56,9 @@ function sendHtml(res, status, html, nonce) {
   sendHtmlBody(res, status, baseHeaders(nonce), html);
 }
 
-function render2faHtml(view, nonce, effectiveRpId = '') {
+function render2faHtml(view, nonce, effectiveRpId = '', lang = 'en') {
   const passkeysJson = safeInlineJson(view.factors.passkeys.map((p) => p.credentialId));
-  let summaryTitle;
-  if (view.kind === 'delete') {
-    summaryTitle = `Approve Secret Deletion: ${view.target}`;
-  } else if (view.kind === 'set-overwrite') {
-    summaryTitle = `Approve Secret Overwrite: ${view.target}`;
-  } else if (view.kind === 'set-create') {
-    summaryTitle = `Approve New Secret: ${view.target}`;
-  } else if (view.kind === 'once-drop') {
-    summaryTitle = `Approve One-Time Action Drop: ${view.action}`;
-  } else {
-    summaryTitle = `Approve Action: ${view.action}`;
-  }
+  const request = view.message[lang].split('\n').map((line) => `<p dir="auto">${escapeHtml(line)}</p>`).join('\n  ');
   const expiresIso = new Date(view.expiresAt).toISOString();
 
   return `<!doctype html>
@@ -83,6 +73,7 @@ body{font-family:system-ui,-apple-system,sans-serif;max-width:520px;margin:2rem 
 dt{color:#9aa;font-size:.85rem;margin-top:.6rem}
 dd{margin:.15rem 0 0;font-family:ui-monospace,monospace;word-break:break-all}
 dd code{white-space:pre-wrap;word-break:break-word}
+.request p{margin:.35rem 0;word-break:break-word}
 .row{display:flex;gap:.5rem;margin-top:1rem;flex-wrap:wrap}
 input,button{font-size:1rem;padding:.55rem .8rem;border-radius:6px;border:1px solid #444;background:#222;color:#fff}
 button{cursor:pointer;background:#2563eb;border-color:#2563eb}
@@ -92,8 +83,12 @@ button.deny{background:#7f1d1d;border-color:#991b1b}
 </head>
 <body>
 <div class="card">
-  <h2>${escapeHtml(summaryTitle)}</h2>
+  <h2>Approve this request?</h2>
+  <div class="request">
+  ${request}
+  </div>
   <dl>
+    <dt>Action</dt><dd>${escapeHtml(view.action ?? view.kind)}</dd>
     <dt>Profile</dt><dd>${escapeHtml(view.profile)}</dd>
     <dt>Arguments</dt><dd><code>${escapeHtml(view.argsDisplay)}</code> (hash ${escapeHtml(view.argHashPrefix)})</dd>
     <dt>Required Gates</dt><dd>${escapeHtml(view.required.join(', '))}</dd>
@@ -279,7 +274,13 @@ document.getElementById('enroll-btn').addEventListener('click', async () => {
       }),
     });
     const data = await res.json();
-    statusEl.textContent = res.ok ? ('Enrolled passkey: ' + data.credentialId) : ('Error: ' + (data.error || res.status));
+    statusEl.textContent = res.ok ? 'Not added yet. Compare this id with the one in the terminal, and answer there:' : ('Error: ' + (data.error || res.status));
+    if (res.ok) {
+      document.getElementById('enroll-btn').disabled = true;
+      const id = document.createElement('dd');
+      id.textContent = data.credentialId;
+      statusEl.appendChild(id);
+    }
   } catch (err) {
     statusEl.textContent = 'Passkey enrollment error: ' + (err && err.message ? err.message : String(err));
   }
@@ -299,6 +300,7 @@ export class Auth2faServer {
   #origin;
   #onSecurityAlert;
   #onApproved;
+  #guard = null;
   #auditBuckets = new Map();
   #globalAuditTimestamps = [];
   #server = null;
@@ -332,6 +334,11 @@ export class Auth2faServer {
 
   setOnApproved(fn) {
     this.#onApproved = typeof fn === 'function' ? fn : null;
+  }
+
+  /** `fn` gives why no answer may count now (the port is open to the internet), or null. Asked before each one. */
+  setGuard(fn) {
+    this.#guard = typeof fn === 'function' ? fn : null;
   }
 
   #recordThrottled2faAudit(bucketKey, entry) {
@@ -494,6 +501,11 @@ export class Auth2faServer {
       }
     }
 
+    // Tailscale sets this on a request from the internet, and removes one that the client sent.
+    if (req.headers['tailscale-funnel-request'] !== undefined) {
+      return sendJson(res, 403, { error: 'ask-2fa is forbidden over Tailscale Funnel; turn Funnel off for this port' }, nonce);
+    }
+
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     if (req.method === 'GET' && url.pathname === '/healthz') {
       return sendJson(res, 200, { ok: true }, nonce);
@@ -505,14 +517,14 @@ export class Auth2faServer {
       if (!view) {
         return sendHtml(res, 404, '<!doctype html><html><body>Challenge not found or expired.</body></html>', nonce);
       }
-      return sendHtml(res, 200, render2faHtml(view, nonce, this.effectiveRpId), nonce);
+      return sendHtml(res, 200, render2faHtml(view, nonce, this.effectiveRpId, /^he\b/i.test(String(req.headers['accept-language'] ?? '')) ? 'he' : 'en'), nonce);
     }
 
     const getEnrollMatch = /^\/2fa\/enroll\/([0-9a-f]{64})$/.exec(url.pathname);
     if (req.method === 'GET' && getEnrollMatch) {
       const view = this.#twoFactorStore?.getPasskeyEnrollmentView?.(getEnrollMatch[1]) ?? null;
       if (!view) {
-        return sendHtml(res, 404, '<!doctype html><html><body>Passkey enrollment link not found or expired.</body></html>', nonce);
+        return sendHtml(res, 404, '<!doctype html><html><body>This link has expired or was used already. If you did not use it, answer no in the terminal.</body></html>', nonce);
       }
       return sendHtml(res, 200, renderEnrollPasskeyHtml(view, nonce), nonce);
     }
@@ -527,6 +539,8 @@ export class Auth2faServer {
         return sendJson(res, 501, { error: '2FA store unavailable' }, nonce);
       }
       const body = await readJsonBody(req, VERIFY_BODY_OPTS);
+      const closed = this.#twoFactorStore.getPasskeyEnrollmentView(postEnrollMatch[1]) ? await this.#guard?.() : null;
+      if (closed) return sendJson(res, 403, { error: closed }, nonce);
       try {
         const resEnroll = this.#twoFactorStore.completePasskeyEnrollment(postEnrollMatch[1], {
           credentialId: body.credentialId,
@@ -538,7 +552,8 @@ export class Auth2faServer {
             op: 'admin-2fa-enroll-passkey',
             caller: 'tailnet-2fa',
             target: resEnroll.credentialId,
-            verdict: 'ok',
+            verdict: 'waiting',
+            detail: 'waits for the admin at the terminal',
           });
         } catch (err) {
           // Best-effort post-enrollment audit.
@@ -583,6 +598,9 @@ export class Auth2faServer {
         );
       }
 
+      const closed = preView && body.decision !== 'deny' ? await this.#guard?.() : null;
+      if (closed) return sendJson(res, 403, { error: closed }, nonce);
+
       const result = this.#approvalEngine.verify2faByToken(postMatch[1], {
         decision: body.decision,
         kind: body.kind,
@@ -619,7 +637,7 @@ export class Auth2faServer {
         void Promise.resolve(
           this.#onSecurityAlert({
             type: '2fa-lockout',
-            text: 'SECURITY ALERT: 2FA verification was globally locked after 5 failed attempts. Reset via angelia-secrets-admin 2fa reset-lockout.',
+            ...twoFactorLockNotice(result.alertOwner),
           }),
         ).catch((err) => logMetadataOnly('auth-2fa-server', 'security-alert-failed', err));
       }

@@ -39,20 +39,21 @@ import {
   parseEntryRef,
   parseAndValidatePolicy,
 } from './policy.mjs';
-import { AUTO_ENTRY, entryUrlHost, gatesForLevel, hostFit, isExactFit, isTopLevelDomain, isValidHostArg, levelForLogin, parseApprovalLevel, resolveApprovalLevel, stricterLevel } from './entry-select.mjs';
+import { AUTO_ENTRY, entryUrlHost, portThatBlocks, gatesForLevel, hostFit, isExactFit, isTopLevelDomain, isValidHostArg, levelForLogin, parseApprovalLevel, resolveApprovalLevel, stricterLevel } from './entry-select.mjs';
 import { pageCheckState } from './login-script.mjs';
 import { LoginPageStore, argsAuditText, pageAuditText, pageForMessage, parseLoginPage } from './login-pages.mjs';
 import { codeIsLate, runWebLogin, parseLoginAddress } from './web-login.mjs';
 import { SELECTOR_FIELDS } from './login-action.mjs';
 import { unixSocketJsonRequest } from '../shared/http-transport.mjs';
 import { TAB_ID_RE, readChromeTabUrl } from '../shared/chrome-tab.mjs';
-import { applyPolicyEdit, assertPinsKept, summarizePolicy, vaultCoreChanged } from './policy-edit.mjs';
+import { applyPolicyEdit, assertPinsKept, summarizePolicy, vaultCoreChanged, twoFactorConfigProblem, twoFactorLevels, twoFactorUses } from './policy-edit.mjs';
 import { exportAngeliaEnv, exportEnvTarget } from './runners/env-export.mjs';
 import { RUNNER_USER_LINUX_ONLY, isRunnerUidPoisoned, poisonRunnerUid, reapRunnerUidProcesses, resolveRunnerIdentityAsync, runPinnedAction, validateActionArgs, withRunnerUidLock } from './runners/script-runner.mjs';
 import { assertAbsoluteSafePath, readFileSafe, resolveUserIds, verifyParentDirSafe, writeFileAtomicSafe } from './security/fs-safe.mjs';
 import { sanitizeGDriveError } from './storage/sync-gdrive.mjs';
 import { zeroBuffer } from './storage/vault.mjs';
 import { DropServer } from './web/drop-server.mjs';
+import { TWO_FACTOR_OFF, entryPortNotice, newFactorNotice, twoFactorOffNotice } from './approval-text.mjs';
 import { TunnelManager } from './web/tunnels.mjs';
 import { logMetadataOnly } from './security/fs-safe.mjs';
 
@@ -70,6 +71,8 @@ const VAULT_LOCKED_ERROR = 'the vault is locked, send /secret unlock';
 const SCRIPT_CHANGED_ERROR = 'the script changed, send /restart (if it stays, the owner must check its pin in the policy)';
 // Fields that only say where a value may go, not a value to use.
 const ENTRY_ROUTING_FIELDS = new Set(['URL', 'AngeliaHosts', ENTRY_ALIASES_FIELD, ENTRY_PAGE_FIELD, 'TimeOtp-Length', 'TimeOtp-Period', 'TimeOtp-Algorithm']);
+// The id of a box in a snapshot of the page, or "-" to leave that box out (chrome_login.py).
+const BOX_REF_RE = /^(?:e[0-9]{1,5}|-)$/;
 const ENTRY_UNUSABLE_ERROR = 'vault entry not found or not usable for this action';
 // Shorter than the plugin's request time limit minus its longest wait for a run.
 const TAB_READ_TIMEOUT_MS = 4_000;
@@ -91,7 +94,7 @@ const MAIN_PID_CACHE_TTL_MS = 2000;
 const MAIN_PID_FAIL_CACHE_TTL_MS = 250;
 const MAX_NOTICE_SCRIPT_TASKS = 4;
 const SECURITY_ALERT_TYPES = new Set([
-  'security-alert', 'runner-reap-failed', 'tunnel-binary-missing', 'ask-lockout', '2fa-lockout', 'gdrive-auth-expired',
+  'security-alert', 'runner-reap-failed', 'tunnel-binary-missing', 'ask-lockout', '2fa-lockout', '2fa-new-factor', 'gdrive-auth-expired',
   'gdrive-conflict-check-degraded', 'gdrive-remote-kdf-over-limit', 'gdrive-remote-rekey',
   'kdbx-kdf-downgrade-refused', 'sync-error', 'vault-locked',
 ]);
@@ -260,6 +263,8 @@ export class BrokerCore {
   #now;
   #requestHistory = new Map();
   #entryMisses = new Map();
+  /** Entries whose owner was told that the port in their address is not supported. */
+  #portNoticed = new Set();
   #runRateHistory = new Map();
   #maxRunsPerProfilePerMin;
   #maxUnlockFailures;
@@ -314,6 +319,8 @@ export class BrokerCore {
   #maxConcurrentPeerCred;
   #maxPeerCredFailuresPerMin;
   #tunnelManager;
+  /** The last look at Tailscale Funnel for the port of the 2FA page. @type {{ at: number, result: Promise<string | null> | null }} */
+  #funnelCheck = { at: -Infinity, result: null };
   #dropStore;
   #dropServer;
   #actionSecretsCalls = [];
@@ -457,6 +464,7 @@ export class BrokerCore {
       onThrottledAudit: (bucketKey, entry) => this.#recordThrottledAudit(bucketKey, entry),
       onSubmit: (drop, decrypted) => this.#handleDropSubmission(drop, decrypted),
     });
+    this.#auth2faServer?.setGuard?.(() => this.#funnelProblem());
     this.#auth2faServer?.setOnApproved?.((approval) => this.#handle2faApproved(approval));
     this.#approvalEngine.setOnApproved?.((summary) => this.#onActionApproved(summary));
   }
@@ -507,7 +515,7 @@ export class BrokerCore {
   }
 
   /** @param {Record<string, any>} opts0 */
-  emitNotice({ type = 'notice', text, approvalId, reply }) {
+  emitNotice({ type = 'notice', text, texts, approvalId, reply }) {
     if (!text) return;
     const item = {
       id: randomBytes(8).toString('hex'),
@@ -517,7 +525,7 @@ export class BrokerCore {
       ...(approvalId ? { approvalId } : {}),
     };
     // For the daemon only: the notice script and the admin list have the text.
-    const daemonItem = reply ? { ...item, reply } : item;
+    const daemonItem = { ...item, ...(texts ? { texts } : {}), ...(reply ? { reply } : {}) };
     this.#notices.push(item);
     if (this.#notices.length > MAX_NOTICE_QUEUE) {
       this.#notices.shift();
@@ -575,6 +583,47 @@ export class BrokerCore {
       type: 'vault-locked',
       text: `Secrets: automatic unlock failed: ${text}. The vault is locked, send /secret unlock.`,
     });
+  }
+
+  /** Which part of 2FA is missing here ('page' or 'factor'), or null. */
+  #twoFactorMissing() {
+    if (!this.#auth2faServer) return 'page';
+    return this.#twoFactorStore?.hasEnrolledFactors() ? null : 'factor';
+  }
+
+  /** Why the 2FA page may not be used now: Tailscale Funnel opens its port to the internet. Null for a page without Tailscale. */
+  async #funnelProblem({ maxAgeMs = 0 } = {}) {
+    if (this.#monoNow() - this.#funnelCheck.at < maxAgeMs) return this.#funnelCheck.result;
+    const at = this.#monoNow();
+    const result = this.#askFunnel();
+    this.#funnelCheck = { at, result };
+    return result;
+  }
+
+  async #askFunnel() {
+    const origin = this.#policy.transport?.tailnet_origin;
+    const u = origin ? new URL(origin) : null;
+    if (!u?.hostname.endsWith('.ts.net')) return null;
+    try {
+      await this.#tunnelManager?.verifyPortNotFunneled?.(Number(u.port) || 443);
+      return null;
+    } catch (err) {
+      return `the 2FA page is closed: ${err?.message || String(err)}`;
+    }
+  }
+
+  /** Why nobody could answer a 2FA request now, or null. */
+  async #twoFactorProblem() {
+    const missing = this.#twoFactorMissing();
+    // An agent can ask often: one look every few seconds. The answer itself is checked fresh (setGuard).
+    return missing ? TWO_FACTOR_OFF[missing].en : this.#funnelProblem({ maxAgeMs: 5_000 });
+  }
+
+  /** At the start: a policy that needs 2FA where it cannot work still loads, and the owner hears it. */
+  reportTwoFactor() {
+    const uses = twoFactorUses(this.#policy);
+    const why = uses.length > 0 ? this.#twoFactorMissing() : null;
+    if (why) this.emitNotice({ type: '2fa-off', ...twoFactorOffNotice({ uses, why }) });
   }
 
   #hasNoticeChannel() {
@@ -1320,6 +1369,7 @@ export class BrokerCore {
       ),
       hasNoticeChannel: this.#hasNoticeChannel(),
       hasOwners: this.#policy.owners.length > 0,
+      twoFactorProblem: twoFactorConfigProblem(this.#policy, this.#twoFactorMissing()),
       agentGroup: this.#policy.transport?.agent_group ?? 'angelia',
       ownerTurnProfiles,
       profiles,
@@ -1758,6 +1808,10 @@ export class BrokerCore {
             error: 'secret deletion over chat requires enrolled 2FA; use angelia-secrets-admin delete',
           },
         };
+      }
+      const no2fa = body?.approvalId ? null : await this.#twoFactorProblem();
+      if (no2fa) {
+        return { status: 403, json: { ok: false, error: `secret deletion over chat needs 2FA, and that does not work here: ${no2fa}` } };
       }
       let targetName;
       try {
@@ -2765,6 +2819,8 @@ export class BrokerCore {
             },
           };
         }
+        const closed = await this.#funnelProblem();
+        if (closed) return { status: 403, json: { ok: false, error: closed } };
         if (approvalId) {
           return {
             status: 403,
@@ -2917,6 +2973,8 @@ export class BrokerCore {
                 },
               };
             }
+            const closed = await this.#funnelProblem();
+            if (closed) return { status: 403, json: { ok: false, error: closed } };
             if (approvalId) {
               return {
                 status: 403,
@@ -3667,6 +3725,13 @@ export class BrokerCore {
     }
     const entryArg = actionSpec.entry_arg ?? null;
     const hostArg = actionSpec.host_arg ?? null;
+    // After the host, a login on a tab takes only the ids of boxes: any other text would only reach the owner's message.
+    if ((actionSpec.tab_arg ?? null) !== null && cleanArgs.some((a, i) => i > hostArg && !this.#shownArgPositions(actionSpec).includes(i) && !BOX_REF_RE.test(a))) {
+      this.#recordThrottledAudit('action-run:denied', {
+        op: 'action-run', caller: 'agent', profile, target: actionName, verdict: 'denied', detail: 'an argument after the host is not a box id',
+      });
+      return { status: 400, json: { ok: false, error: `action "${actionName}" takes only box ids (such as e12) or "-" after the site host` } };
+    }
     if (actionSpec.builtin) {
       // Before the vault lookup and the ask: these say nothing about entries.
       if (!this.#loginSocket || !existsSync(this.#loginSocket)) return { status: 503, json: { ok: false, error: NO_LOGIN_SERVICE_ERROR } };
@@ -3863,6 +3928,14 @@ export class BrokerCore {
       }
     } else if (!(gates.length === 1 && gates[0] === 'auto')) {
       if (!approvalId) {
+        const no2fa = gates.includes('ask-2fa') ? await this.#twoFactorProblem() : null;
+        if (no2fa) {
+          const error = `the owner must approve this with 2FA, and that does not work here: ${no2fa}. Tell the owner`;
+          // It counts like a refused lookup, so it cannot be used to find out which entries there are.
+          if (entryArg !== null) this.#recordEntryMiss(profile, actionName, error);
+          else this.#recordThrottledAudit('action-run:2fa-off', { op: 'action-run', caller: 'agent', profile, target: actionName, approval: gates.join('+'), verdict: 'denied', detail: error });
+          return { status: 403, json: { ok: false, error } };
+        }
         let ownerTurnVerified = false;
         if (gates.includes('owner-turn')) {
           const turnRes = await checkOwnerTurnNow();
@@ -4594,8 +4667,19 @@ export class BrokerCore {
     list = list.filter((c) => c.title !== AUTO_ENTRY);
     if (list.length === 0) return miss('not found');
     if (host) {
+      const named = list;
       list = list.filter((c) => this.#hostFit(actionSpec, c, host));
-      if (list.length === 0) return miss('host does not fit the entry');
+      if (list.length === 0) {
+        const other = named.find((c) => portThatBlocks(c.url, host));
+        if (!other) return miss('host does not fit the entry');
+        const port = portThatBlocks(other.url, host);
+        // The owner hears why, once for each entry; the agent gets the common answer.
+        if (!this.#portNoticed.has(other.uuid)) {
+          this.#portNoticed.add(other.uuid);
+          this.emitNotice({ type: 'entry-port', ...entryPortNotice({ title: other.title, port }) });
+        }
+        return miss(`the address of the entry has port ${port}, and logins work only on 443`);
+      }
     }
     let usable = [];
     let lastReason = 'no usable field';
@@ -4676,6 +4760,10 @@ export class BrokerCore {
     }
     if (!this.#policyPath) {
       return { status: 400, json: { ok: false, error: 'no policy file configured; edit the policy by hand' } };
+    }
+    const missing = op === 'set' && String(body.level ?? '').trim().toLowerCase() === '2fa' ? this.#twoFactorMissing() : null;
+    if (missing) {
+      return { status: 400, json: { ok: false, error: `the level 2fa cannot work here: ${TWO_FACTOR_OFF[missing].en}. "every" asks you each time` } };
     }
     const run = async () => {
       let edited;
@@ -5316,6 +5404,7 @@ export class BrokerCore {
           code: body?.code,
         });
         this.#recordPostMutationAudit({ op: 'admin-2fa-confirm-totp', caller: 'admin', verdict: 'ok' });
+        this.emitNotice({ type: '2fa-new-factor', ...newFactorNotice({ passkey: false, label: res.label }) });
         return { status: 200, json: { ok: true, ...res } };
       } catch (err) {
         return { status: 400, json: { ok: false, error: err.message } };
@@ -5371,6 +5460,30 @@ export class BrokerCore {
       }
     }
 
+    // The passkey that the page made: its state, and the yes or no of the admin who compared its id.
+    if (m === 'POST' && path === '/admin/2fa/passkey-status') {
+      if (!this.#twoFactorStore) return { status: 501, json: { ok: false, error: '2FA store is not enabled' } };
+      return { status: 200, json: { ok: true, ...this.#twoFactorStore.passkeyEnrollmentStatus(body?.enrollmentId) } };
+    }
+
+    if (m === 'POST' && path === '/admin/2fa/confirm-passkey') {
+      if (!this.#twoFactorStore) return { status: 501, json: { ok: false, error: '2FA store is not enabled' } };
+      const enrollmentId = body?.enrollmentId;
+      if (body?.accept !== true) {
+        const res = this.#twoFactorStore.cancelPasskeyEnrollment(enrollmentId);
+        this.#recordPostMutationAudit({ op: 'admin-2fa-enroll-passkey', caller: 'admin', target: String(enrollmentId ?? '').slice(0, 24), verdict: 'refused' });
+        return { status: 200, json: { ok: true, ...res } };
+      }
+      try {
+        const res = this.#twoFactorStore.confirmPasskeyEnrollment({ enrollmentId, credentialId: body?.credentialId });
+        this.#recordPostMutationAudit({ op: 'admin-2fa-enroll-passkey', caller: 'admin', target: res.credentialId, verdict: 'ok' });
+        this.emitNotice({ type: '2fa-new-factor', ...newFactorNotice({ passkey: true, label: res.label, id: res.credentialId }) });
+        return { status: 200, json: { ok: true, ...res } };
+      } catch (err) {
+        return { status: 400, json: { ok: false, error: err.message } };
+      }
+    }
+
     if (m === 'POST' && path === '/admin/2fa/enroll-passkey') {
       if (!this.#twoFactorStore) {
         return { status: 501, json: { ok: false, error: '2FA store is not enabled' } };
@@ -5390,6 +5503,7 @@ export class BrokerCore {
           label: body?.label,
         });
         this.#recordPostMutationAudit({ op: 'admin-2fa-enroll-passkey', caller: 'admin', target: res.credentialId, verdict: 'ok' });
+        this.emitNotice({ type: '2fa-new-factor', ...newFactorNotice({ passkey: true, label: res.label, id: res.credentialId }) });
         return { status: 200, json: { ok: true, ...res } };
       } catch (err) {
         return { status: 400, json: { ok: false, error: err.message } };
@@ -5457,6 +5571,11 @@ export class BrokerCore {
             'vault backend, path, unlock, keyfile, cipher, kdf, group, or sync target/scope changed; broker restart is required',
           );
         }
+        // A level that is new. One that was there before stays: the logins under it are refused with the reason.
+        const missing = this.#twoFactorMissing();
+        const before = twoFactorLevels(this.#policy);
+        const added = missing ? twoFactorLevels(nextPolicy).filter((x) => !before.includes(x)) : [];
+        if (added.length > 0) throw new Error(`2fa cannot work here (${added.join(', ')}): ${TWO_FACTOR_OFF[missing].en}`);
         this.#policy = nextPolicy;
         this.#windowGrants.clear();
         this.#tunnelManager?.updateConfig?.({
@@ -5512,6 +5631,7 @@ export class BrokerCore {
     adminMode = 0o600,
     agentGid,
   }) {
+    this.reportTwoFactor();
     const useAgentFd = Number.isInteger(agentFd) && agentFd >= 3;
     const useAdminFd = Number.isInteger(adminFd) && adminFd >= 3;
     if (!useAgentFd) safeUnlinkSocket(agentSocket, this.#enforceRootSocketParent);

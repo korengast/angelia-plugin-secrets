@@ -15,6 +15,12 @@ export const POLICY_USAGE = [
   'Levels: none | window:<N>m|h|d (for example window:8h) | every | 2fa. Use "unset" to remove an override.',
 ].join('\n');
 
+/** After a weaker default level: which money sites still ask each time, and which do not. '' for any other edit. */
+export function weakDefaultNote(edit) {
+  if (edit.op !== 'set' || edit.kind !== 'default' || !/^(?:none|window:)/i.test(edit.level)) return '';
+  return 'A bank, card or broker that the plugin knows keeps its own level (money, see below). For any other, tag the vault entry "bank" or add the site to money_hosts in the policy file.';
+}
+
 function unquote(s) {
   const t = s.trim();
   if (t.length >= 2 && ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")))) return t.slice(1, -1);

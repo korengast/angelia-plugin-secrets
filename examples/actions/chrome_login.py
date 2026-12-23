@@ -138,22 +138,28 @@ def safe_domain(h: str) -> bool:
 
 
 def entry_host(url: str) -> str:
+    host, port = entry_url(url)
+    return host if port in (None, 443) else ""
+
+
+def entry_url(url: str) -> tuple[str, int | None]:
+    """Host and port of the entry's https address; the host is "" when it cannot be used."""
     u = (url or "").strip()
     if not u:
-        return ""
+        return "", None
     if "://" not in u:
         u = "https://" + u
     try:
         p = urlparse(u)
-        _ = p.port  # a bad port raises, as in the broker's URL parser
+        port = p.port  # a bad port raises, as in the broker's URL parser
     except ValueError:
-        return ""
+        return "", None
     # The host from the raw text, as the broker reads it: urlparse drops tabs and takes the last "@".
     m = re.match(r"https://(?:[^@/?#\\]*@)?([^:/?#\\]*)", u, re.I)
     if p.scheme != "https" or not m:
-        return ""
+        return "", None
     h = norm_host(m[1])
-    return h if safe_domain(h) else ""
+    return (h if safe_domain(h) else ""), port
 
 
 def ascii_host(h: str) -> str:
@@ -437,14 +443,15 @@ def main() -> None:
     if any(not REF_RE.match(x) for x in refs):
         out({"ok": False, "error": "bad_ref"})
     url, aliases = vals.get("$ENTRY#URL", ""), vals.get("$ENTRY#AngeliaAliases?", "")
+    other_port = entry_url(url)[1] not in (None, 443)
     if not entry_host(url) and not alias_domains(aliases):
-        out({"ok": False, "error": "entry_has_no_https_url"})
+        out({"ok": False, "error": "entry_port_not_supported" if other_port else "entry_has_no_https_url"})
     extra = vals.get("$ENTRY#AngeliaHosts?", "")
     # The broker allows the aliases ref only with host_arg. Without it the broker never saw the
     # page host, so only the entry's own exact hosts fit.
     broker_checked_host = "$ENTRY#AngeliaAliases?" in vals
     if not (host_allowed(host, url, extra, aliases) if broker_checked_host else host in allowed_hosts(url, extra)):
-        out({"ok": False, "error": "host_not_allowed_for_entry"})
+        out({"ok": False, "error": "entry_port_not_supported" if other_port else "host_not_allowed_for_entry"})
     www_host = "www." + host
     page = vals.get("$ENTRY#AngeliaPage?", "")
 

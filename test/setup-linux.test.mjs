@@ -29,6 +29,7 @@ async function server(t, { table = TABLE, restricted = '1', on = () => null } = 
   const home = makeTempDir(t, 'aps-srv-');
   const root = makeTempDir(t, 'aps-root-');
   const a = await makeAngelia(home, { table });
+  const { version } = JSON.parse(readFileSync(join(a.root, 'package.json'), 'utf8'));
   mkdirSync(join(home, '.local/bin'), { recursive: true });
   symlinkSync(join(a.root, 'dist/cli/cli.js'), join(home, '.local/bin/angelia'));
   writeFileSync(join(home, '.local/bin/claude'), '#!/bin/sh\n', { mode: 0o755 });
@@ -107,7 +108,7 @@ async function server(t, { table = TABLE, restricted = '1', on = () => null } = 
       while (/^[A-Z_]+=/.test(rest[0])) { const [k, ...v] = rest.shift().split('='); env[k] = v.join('='); }
       const [cmd, ...more] = rest;
       if (cmd === 'angelia') {
-        if (more[0] === '--version') return ok(`angelia ${m.version ?? '0.4.48'} (abc)`);
+        if (more[0] === '--version') return ok(`angelia ${m.version ?? version} (abc)`);
         return cli(more, env.ANGELIA_CONFIG, env);
       }
       if (cmd === '/usr/bin/node') return realRun(process.execPath, more, { ...opts, env });
@@ -147,7 +148,7 @@ test('Linux: the whole setup, and a second run that changes nothing', async (t) 
   assert.equal(r.code, 0, r.text);
   assert.deepEqual(r.left, []);
   assert.equal(m.service, 'system');
-  assert.equal(m.npm, 'angelia-gateway@0.4.48');
+  assert.equal(m.npm, `angelia-gateway@${JSON.parse(readFileSync(join(m.angeliaRoot, 'package.json'), 'utf8')).version}`);
   assert.equal(m.operator, 'angelia-secrets');
   // Playwright runs where passwords are typed, so each file has a hash, and nothing else is fetched.
   const pip = m.calls.find((c) => c.includes('/pip install')) ?? '';

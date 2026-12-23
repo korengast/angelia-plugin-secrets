@@ -85,22 +85,37 @@ function asciiHost(h) {
   return /^[\x00-\x7f]*$/.test(a) && HOST_RE.test(a) ? a : '';
 }
 
-/** Host of an https URL as chrome_login.py reads it ("" when unusable). */
+/**
+ * Host of an https URL as chrome_login.py reads it ("" when unusable). An address with another port than 443 gives
+ * none: a login fills only on 443, and that can be another service on the same host.
+ */
 export function entryUrlHost(url) {
+  const r = readEntryUrl(url);
+  return r && r.port === '' ? r.host : '';
+}
+
+/** The port of the entry's address when it is what keeps the entry from this page host, else null. */
+export function portThatBlocks(url, host) {
+  const r = readEntryUrl(url);
+  return r && r.port !== '' && r.host && (r.host === host || isSubdomainOf(host, asciiHost(r.host))) ? r.port : null;
+}
+
+/** { host, port } of an https URL, port '' for 443; or null. */
+function readEntryUrl(url) {
   let u = String(url ?? '').trim();
-  if (!u) return '';
+  if (!u) return null;
   if (!u.includes('://')) u = `https://${u}`;
   let parsed;
   try {
     parsed = new URL(u);
   } catch {
-    return '';
+    return null;
   }
-  if (parsed.protocol !== 'https:') return '';
+  if (parsed.protocol !== 'https:') return null;
   // WHATWG URL turns IDN into punycode; the script refuses non-ASCII hosts, so read the raw text too.
   const rawHost = /^https:\/\/(?:[^@/?#\\]*@)?([^:/?#\\]*)/i.exec(u)?.[1] ?? '';
   const h = normHost(rawHost);
-  return safeDomain(h) ? h : '';
+  return { host: safeDomain(h) ? h : '', port: parsed.port };
 }
 
 /** The entry's own exact hosts: its URL host plus AngeliaHosts (comma separated). */

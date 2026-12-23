@@ -24,6 +24,11 @@ const ASK_LOCKOUT_MS = 300_000;
 const MAX_GLOBAL_ASK_FAILS = 10;
 const MAX_GLOBAL_2FA_FAILURES = 5;
 const GLOBAL_2FA_WINDOW_MS = 15 * 60_000;
+export const LOCK_2FA_MS = 15 * 60_000;
+// The lock ends by itself, so guesses of 6-digit codes also get a limit per day: 20 a day with 3 valid codes
+// in 1,000,000 is a chance of about 2% in a whole year.
+const TOTP_FAIL_WINDOW_MS = 24 * 3_600_000;
+const MAX_TOTP_FAILS_PER_WINDOW = 20;
 const MAX_TOTAL_PENDING = 64;
 const MAX_PROFILE_PENDING = 8;
 const CREATE_RATE_WINDOW_MS = 10 * 60_000;
@@ -363,8 +368,21 @@ function defaultLockout() {
   return {
     failedAttempts: 0,
     windowStartMs: null,
-    lockedHard: false,
-    lockedAt: null,
+    lockedUntil: null,
+    totpFailures: [], // when the wrong codes of the last day came
+  };
+}
+
+/** The lock in the file. A lock of an earlier version had no end: it ends 15 minutes after it began. */
+function readLockout(raw, t) {
+  if (!raw || typeof raw !== 'object') return defaultLockout();
+  const until = raw.lockedHard ? (Number(raw.lockedAt) || t) + LOCK_2FA_MS : Number(raw.lockedUntil) || null;
+  return {
+    failedAttempts: Number(raw.failedAttempts) || 0,
+    windowStartMs: raw.windowStartMs ?? null,
+    // Never longer than one lock from now, also when the clock was wrong.
+    lockedUntil: until === null ? null : Math.min(until, t + LOCK_2FA_MS),
+    totpFailures: Array.isArray(raw.totpFailures) ? raw.totpFailures.filter((x) => Number.isFinite(x)).map((x) => Math.min(x, t)) : [],
   };
 }
 
@@ -409,14 +427,7 @@ export class TwoFactorStore {
     this.#data = {
       totp: parsed.totp ?? null,
       passkeys: Array.isArray(parsed.passkeys) ? parsed.passkeys : [],
-      lockout: parsed.lockout && typeof parsed.lockout === 'object'
-        ? {
-            failedAttempts: Number(parsed.lockout.failedAttempts ?? 0),
-            windowStartMs: parsed.lockout.windowStartMs ?? null,
-            lockedHard: Boolean(parsed.lockout.lockedHard),
-            lockedAt: parsed.lockout.lockedAt ?? null,
-          }
-        : defaultLockout(),
+      lockout: readLockout(parsed.lockout, this.#now()),
     };
   }
 
@@ -438,7 +449,7 @@ export class TwoFactorStore {
   }
 
   isLockedOut() {
-    return Boolean(this.#data.lockout?.lockedHard);
+    return this.#now() < (this.#data.lockout.lockedUntil ?? 0);
   }
 
   resetLockout() {
@@ -453,6 +464,7 @@ export class TwoFactorStore {
       totpLabel: this.#data.totp?.label ?? null,
       passkeyCount: this.#data.passkeys.length,
       lockedGlobal: this.isLockedOut(),
+      ...(this.isLockedOut() ? { lockedUntil: new Date(this.#data.lockout.lockedUntil).toISOString() } : {}),
       passkeys: this.#data.passkeys.map((p) => ({
         credentialId: p.credentialId,
         label: p.label,
@@ -582,7 +594,8 @@ export class TwoFactorStore {
   getPasskeyEnrollmentView(enrollToken) {
     this.#prunePasskeyEnrollments();
     const rec = this.#pendingPasskeys.get(enrollToken);
-    if (!rec) return null;
+    // A link works once; what it made waits for the admin.
+    if (!rec || rec.candidate) return null;
     return {
       enrollmentId: rec.enrollmentId,
       enrollToken: rec.enrollToken,
@@ -610,12 +623,19 @@ export class TwoFactorStore {
     return hosts;
   }
 
-  /** @param {any} enrollToken @param {Record<string, any>} [opts1] */
+  /**
+   * The page made a passkey. Who has the link can do that, so it approves nothing yet: it waits until the admin
+   * at the terminal confirms its id (confirmPasskeyEnrollment), and expires with the link.
+   * @param {any} enrollToken @param {Record<string, any>} [opts1]
+   */
   completePasskeyEnrollment(enrollToken, { credentialId, clientDataJSON, authenticatorData } = {}) {
     this.#prunePasskeyEnrollments();
     const rec = this.#pendingPasskeys.get(enrollToken);
     if (!rec) {
       throw new Error('unknown or expired passkey enrollment link');
+    }
+    if (rec.candidate) {
+      throw new Error('this link was used already; if that was not you, answer no in the terminal');
     }
     if (this.#now() > rec.expiresAt) {
       this.#pendingPasskeys.delete(enrollToken);
@@ -656,41 +676,85 @@ export class TwoFactorStore {
       throw new Error('WebAuthn registration credentialId mismatch');
     }
 
-    this.#pendingPasskeys.delete(enrollToken);
-    const saved = this.registerPasskey({
+    if (this.#data.passkeys.some((p) => p.credentialId === parsedAuth.credentialId)) {
+      throw new Error('this passkey is enrolled already');
+    }
+    rec.candidate = {
       credentialId: parsedAuth.credentialId,
       publicKeyPem: parsedAuth.publicKeyPem,
       rpId: rec.rpId,
       signCount: parsedAuth.signCount,
       label: rec.label,
-    });
-    return { ok: true, ...saved };
+    };
+    return { ok: true, status: 'waiting', credentialId: parsedAuth.credentialId, label: rec.label, rpId: rec.rpId };
   }
 
-  #recordFailure(reason) {
+  #enrollmentById(enrollmentId) {
+    this.#prunePasskeyEnrollments();
+    return [...this.#pendingPasskeys.values()].find((r) => r.enrollmentId === enrollmentId) ?? null;
+  }
+
+  /** For the terminal: { status: 'open' | 'waiting' | 'gone', credentialId? }. */
+  passkeyEnrollmentStatus(enrollmentId) {
+    const rec = this.#enrollmentById(enrollmentId);
+    if (!rec) return { status: 'gone' };
+    return rec.candidate ? { status: 'waiting', credentialId: rec.candidate.credentialId } : { status: 'open' };
+  }
+
+  /** The admin compared the id. `credentialId` must be the one that waits, so the yes is for that key only. */
+  confirmPasskeyEnrollment({ enrollmentId, credentialId }) {
+    const rec = this.#enrollmentById(enrollmentId);
+    if (!rec?.candidate) throw new Error('no passkey waits for this confirmation (the link may have expired)');
+    if (credentialId !== rec.candidate.credentialId) throw new Error('that is not the id of the passkey that waits');
+    const saved = this.registerPasskey(rec.candidate);
+    this.#pendingPasskeys.delete(rec.enrollToken);
+    return saved;
+  }
+
+  /** Ends the link and forgets a passkey that waits. */
+  cancelPasskeyEnrollment(enrollmentId) {
+    const rec = this.#enrollmentById(enrollmentId);
+    if (rec) this.#pendingPasskeys.delete(rec.enrollToken);
+    return { cancelled: Boolean(rec) };
+  }
+
+  #totpFailures() {
     const t = this.#now();
-    const l = this.#data.lockout ?? defaultLockout();
+    return this.#data.lockout.totpFailures.filter((x) => t - x < TOTP_FAIL_WINDOW_MS);
+  }
+
+  /** The right answer. The wrong codes of the day stay counted, so it gives nobody new guesses. */
+  #recordSuccess() {
+    this.#data.lockout = { ...defaultLockout(), totpFailures: this.#totpFailures() };
+    this.#save();
+  }
+
+  #recordFailure(reason, { totp = false } = {}) {
+    const t = this.#now();
+    const l = this.#data.lockout;
+    l.totpFailures = this.#totpFailures();
+    if (totp) l.totpFailures.push(t);
+    const day = totp && l.totpFailures.length >= MAX_TOTP_FAILS_PER_WINDOW;
     if (!l.windowStartMs || t - l.windowStartMs > GLOBAL_2FA_WINDOW_MS) {
       l.windowStartMs = t;
       l.failedAttempts = 0;
     }
     l.failedAttempts += 1;
     if (l.failedAttempts >= MAX_GLOBAL_2FA_FAILURES) {
-      l.lockedHard = true;
-      l.lockedAt = t;
-      this.#data.lockout = l;
+      l.lockedUntil = t + LOCK_2FA_MS;
+      l.failedAttempts = 0;
+      l.windowStartMs = null;
       this.#save();
       return {
         ok: false,
         status: 429,
         lockedGlobal: true,
-        alertOwner: true,
-        reason: `${reason}; 2FA globally locked after repeated failures (reset via angelia-secrets-admin 2fa reset-lockout)`,
+        alertOwner: { day, minutes: LOCK_2FA_MS / 60_000 },
+        reason: `${reason}; 2FA is now locked for ${LOCK_2FA_MS / 60_000} minutes after repeated failures`,
       };
     }
-    this.#data.lockout = l;
     this.#save();
-    return { ok: false, status: 401, reason };
+    return { ok: false, status: 401, reason, ...(day ? { alertOwner: { day, minutes: LOCK_2FA_MS / 60_000 } } : {}) };
   }
 
   verifyFactor({
@@ -709,7 +773,7 @@ export class TwoFactorStore {
         ok: false,
         status: 429,
         lockedGlobal: true,
-        reason: '2FA is globally locked; reset via angelia-secrets-admin 2fa reset-lockout',
+        reason: `2FA is locked after wrong answers; it works again in ${Math.ceil((this.#data.lockout.lockedUntil - this.#now()) / 60_000)} min (or after angelia-secrets-admin 2fa reset-lockout)`,
       };
     }
 
@@ -717,16 +781,18 @@ export class TwoFactorStore {
       if (!this.#data.totp) {
         return { ok: false, status: 403, reason: 'no TOTP factor enrolled' };
       }
+      if (this.#totpFailures().length >= MAX_TOTP_FAILS_PER_WINDOW) {
+        return { ok: false, status: 429, reason: 'too many wrong codes in the last 24 hours; use a passkey, or angelia-secrets-admin 2fa reset-lockout' };
+      }
       const secretBuf = base32Decode(this.#data.totp.secretBase32);
       try {
         const res = verifyTotp(secretBuf, code, {
           nowMs: this.#now(),
           lastUsedStep: this.#data.totp.lastUsedStep ?? -1,
         });
-        if (!res.ok) return this.#recordFailure(res.reason);
+        if (!res.ok) return this.#recordFailure(res.reason, { totp: true });
         this.#data.totp.lastUsedStep = res.step;
-        this.#data.lockout = defaultLockout();
-        this.#save();
+        this.#recordSuccess();
         return { ok: true, factor: 'totp' };
       } finally {
         zeroBuffer(secretBuf);
@@ -736,7 +802,8 @@ export class TwoFactorStore {
     if (kind === 'passkey') {
       const cred = this.#data.passkeys.find((p) => p.credentialId === credentialId);
       if (!cred) {
-        return this.#recordFailure('passkey credential is not enrolled');
+        // It proves nothing and guesses nothing: it counts only for this one request (verify2faByToken).
+        return { ok: false, status: 401, reason: 'passkey credential is not enrolled' };
       }
       const rpId = expectedRpId ?? cred.rpId;
       if (cred.rpId !== rpId) {
@@ -753,8 +820,7 @@ export class TwoFactorStore {
       });
       if (!res.ok) return this.#recordFailure(res.reason);
       cred.signCount = res.newSignCount;
-      this.#data.lockout = defaultLockout();
-      this.#save();
+      this.#recordSuccess();
       return { ok: true, factor: 'passkey', credentialId: cred.credentialId };
     }
 
@@ -1383,6 +1449,8 @@ export class ApprovalEngine {
       argHashPrefix: entry.argHash.slice(0, 12),
       argSummary: entry.argSummary,
       argsDisplay: entry.argsDisplay,
+      // The same words as in the message, so two open pages cannot be mixed up.
+      message: Object.fromEntries(Object.entries(this.#textsOf(entry, null)).map(([lang, x]) => [lang, x.body])),
       required: [...entry.required],
       satisfied: Array.from(entry.satisfied),
       webauthnChallenge: entry.webauthnChallenge,
@@ -1399,22 +1467,9 @@ export class ApprovalEngine {
   noticeFor(approvalId, { base2faUrl } = {}) {
     const entry = this.#pending.get(approvalId);
     if (!entry) throw new Error(`unknown approval id: ${approvalId}`);
-    const texts = renderApproval({
-      kind: entry.kind,
-      profile: entry.profile,
-      action: entry.action,
-      target: entry.target,
-      chatKey: entry.chatKey,
-      required: entry.required,
-      satisfied: [...entry.satisfied],
-      code: entry.required.includes('ask') ? entry.code : null,
-      choices: entry.choices,
-      verifyUrl: entry.verifyToken
-        ? base2faUrl ? `${base2faUrl.replace(/\/$/, '')}/2fa/${entry.verifyToken}` : `2fa-token:${entry.verifyToken}`
-        : null,
-      ttlMs: entry.expiresAt - entry.createdAt,
-      view: entry.view,
-    });
+    const texts = this.#textsOf(entry, entry.verifyToken
+      ? base2faUrl ? `${base2faUrl.replace(/\/$/, '')}/2fa/${entry.verifyToken}` : `2fa-token:${entry.verifyToken}`
+      : null);
     return {
       text: [texts.en.body, texts.en.code].filter(Boolean).join('\n'),
       reply: {
@@ -1425,6 +1480,23 @@ export class ApprovalEngine {
         texts,
       },
     };
+  }
+
+  #textsOf(entry, verifyUrl) {
+    return renderApproval({
+      kind: entry.kind,
+      profile: entry.profile,
+      action: entry.action,
+      target: entry.target,
+      chatKey: entry.chatKey,
+      required: entry.required,
+      satisfied: [...entry.satisfied],
+      code: entry.required.includes('ask') ? entry.code : null,
+      choices: entry.choices,
+      verifyUrl,
+      ttlMs: entry.expiresAt - entry.createdAt,
+      view: entry.view,
+    });
   }
 
   renderNotice(approvalId, opts = {}) {
@@ -1612,9 +1684,9 @@ export class ApprovalEngine {
       }
       return {
         ok: false,
-        status: res.status ?? (entry.status === 'locked' ? 429 : 401),
+        status: entry.status === 'locked' ? 429 : res.status ?? 401,
         reason: res.reason,
-        alertOwner: Boolean(res.alertOwner),
+        alertOwner: res.alertOwner ?? null,
       };
     }
 

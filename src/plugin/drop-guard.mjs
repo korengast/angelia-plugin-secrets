@@ -10,6 +10,9 @@ export const MAX_LEAK_CANDIDATES = 16;
 // submit token `t` are random per drop; either one names the drop. All patterns here are linear:
 // fixed-length or single character-class runs, never a leading `\S*` (that one was quadratic).
 const PATH_RE = /(?:\/|%2f)d(?:\/|%2f){1,2}([0-9a-f]{64})(?![0-9a-f])/gi;
+// The link that makes a new passkey: `<base>/2fa/enroll/<64 hex>`. Cut out like a drop link. The broker has no drop
+// to cancel for it, and the passkey counts only after the admin's yes at the terminal.
+const ENROLL_RE = /(?:\/|%2f)2fa(?:\/|%2f){1,2}enroll(?:\/|%2f){1,2}[0-9a-f]{64}/gi;
 const HEX_RUN_RE = /[0-9a-f]{64,}/gi;
 const FRAG_RE = /(?:^|[#&?\s;,])([kt])(?:=|%3d)([A-Za-z0-9_-]{40,})/gi;
 const CF_RE = /[\p{Cf}\u2028\u2029]/gu;
@@ -69,6 +72,7 @@ function maskSpans(text, isTrackedToken) {
   PATH_RE.lastIndex = 0;
   let m;
   while ((m = PATH_RE.exec(text)) !== null) raw.push([m.index, m.index + m[0].length]);
+  for (const e of text.matchAll(ENROLL_RE)) raw.push([e.index, e.index + e[0].length]);
   // A fragment token on its own is masked only when it is one this plugin handed out: `t=`/`k=` values
   // of other links (signed URLs) stay. A token in the same word as a drop path goes with the path.
   FRAG_RE.lastIndex = 0;
@@ -203,7 +207,8 @@ export class DropLinkRegistry {
     const masked = spans.length || extra.length ? applySpans(text, spans, extra) : text;
     // Residual: after masking, a normalized view still shows a drop path (tracked or not), or a tracked
     // id or token. Such text must not reach the agent.
-    let residual = false;
+    const holdsEnroll = (s) => detectionViews(s).some((v) => v.search(ENROLL_RE) >= 0);
+    let residual = holdsEnroll(text) && holdsEnroll(masked);
     if (paths.size > 0 || tracked.size > 0) {
       const p2 = new Set();
       const b2 = new Set();

@@ -95,7 +95,7 @@ test('secrets settings only in a profile or route block are a clear config error
   let start = null;
   let stop = null;
   let statusProvider = null;
-  const pluginCfg = { mode: 'broker', agent_socket: '/nonexistent-dir-t6/agent.sock', approval_chat: 'whatsapp:owner1' };
+  const pluginCfg = { mode: 'broker', agent_socket: '/nonexistent-dir-t6/agent.sock', approval_chat: 'whatsapp:owner1', owners: ['whatsapp:owner1'] };
   registerWithTestOverridesForTests({
     features: ['private-paths', 'cli-call'],
     stateDir: '/nonexistent-state',

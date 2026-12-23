@@ -29,6 +29,8 @@ import { createSyncAdapterFromPolicy, createVaultFromPolicy } from '../src/broke
 import { ensureKdbxArgon2Wired, KdbxVault, toArrayBuffer } from '../src/broker/storage/kdbx.mjs';
 import { GDriveKdbxSync, sanitizeGDriveError } from '../src/broker/storage/sync-gdrive.mjs';
 import { initVaultWithUnattendedRecovery, UnlockManager } from '../src/broker/storage/unlock.mjs';
+import { TunnelManager } from '../src/broker/web/tunnels.mjs';
+import { fakeServeStatus } from './helpers/index.mjs';
 import { zeroBuffer } from '../src/broker/storage/vault.mjs';
 import { register as registerSecretsPlugin } from '../src/plugin/index.mjs';
 
@@ -1989,6 +1991,7 @@ transport:
         twoFactorStore: twoFaR1,
         approvalEngine: appEngR1,
         auth2faServer: auth2faR1,
+        tunnelManager: new TunnelManager({ tailscaleBin: '/opt/tailscale', execFileFn: fakeServeStatus() }),
         audit: r1Audit,
         stagingRoot: stagingDir,
         enforceRootOwnership: false,

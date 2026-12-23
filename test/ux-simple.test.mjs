@@ -18,6 +18,7 @@ import { UnlockManager } from '../src/broker/storage/unlock.mjs';
 import { parseYamlLite } from '../src/broker/yaml-lite.mjs';
 import { runSecretsCli, hostFromUrl } from '../src/cli/secrets-cli.mjs';
 import { parsePolicyCommand } from '../src/plugin/policy-command.mjs';
+import { fake2fa } from './helpers/index.mjs';
 
 const FAST_KDF = { algorithm: 'argon2id', memory: 8192, passes: 1, parallelism: 1 };
 const sha = (b) => createHash('sha256').update(b).digest('hex');
@@ -146,6 +147,7 @@ async function setup(t, opts = {}) {
     allowNoCgroup: true,
     onNotice: (n) => notices.push(n),
     now,
+    ...fake2fa(),
   });
   t.after(() => broker.shutdown());
   const run = (args, extra = {}) => broker.handleAgentRequest('POST', '/run', {

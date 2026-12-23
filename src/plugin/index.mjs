@@ -24,13 +24,13 @@ import { createSyncAdapterFromPolicy, createVaultFromPolicy } from '../broker/st
 import { UnlockManager, initVaultWithUnattendedRecovery } from '../broker/storage/unlock.mjs';
 import { zeroBuffer } from '../broker/storage/vault.mjs';
 import { TunnelManager } from '../broker/web/tunnels.mjs';
-import { assertLocalModeAllowed, checkSecretsConfig, findScopedSecretsConfigIssues, swipeProblem } from './checks.mjs';
+import { approvalChatProblem, assertLocalModeAllowed, checkSecretsConfig, findScopedSecretsConfigIssues, isUnknownLidChat, swipeProblem } from './checks.mjs';
 import { BrokerPollBackoff, DROP_LINK_WARNING, DropLinkRegistry, cleanErrorText } from './drop-guard.mjs';
 import { publicSuffixProblem } from '../broker/entry-select.mjs';
 import { autoUnlockFromKeychain } from './keychain-unlock.mjs';
 import { feedClaudeLoginCode, runGhLoginWithToken, verifyTmuxPaneExists } from './claude-login.mjs';
-import { isInstanceOwnerDm, ownerIdFromInbound } from './owner-gate.mjs';
-import { parsePolicyCommand } from './policy-command.mjs';
+import { effectiveOwners, isInstanceOwnerDm, ownerIdFromInbound } from './owner-gate.mjs';
+import { parsePolicyCommand, weakDefaultNote } from './policy-command.mjs';
 import { LoginPageStore } from '../broker/login-pages.mjs';
 import { answerOriginRequest, runOriginRelayLoop } from './origin-relay.mjs';
 import { BrokerSocketClient, InProcessBrokerClient } from './socket-client.mjs';
@@ -275,9 +275,36 @@ function registerImpl(api, testOverrides) {
   // Why the core did not take the last swipe message, for the log and /secret status.
   let swipeRefused = null;
 
+  const approvalChatOf = (cfg) => pluginCfg.approval_chat ?? cfg?.defaults?.handoff;
+  // Chats where an owner wrote a /secret command: WhatsApp has two ids for one person, and the owners list may have
+  // the other one.
+  const ownerChats = new Set();
+  let lastChatProblem = null;
+  /** Requests whose message was not sent, so that the caller hears it: nobody can approve them. */
+  const unsentRequests = new Set();
+
+  /** Why nothing is sent to the approval chat, or null. */
+  function noticesOff(cfg) {
+    const chat = approvalChatOf(cfg);
+    const owners = effectiveOwners(cfg, pluginCfg.owners);
+    if (isUnknownLidChat(chat, owners)) return null;
+    const why = approvalChatProblem(chat, owners);
+    return why && !(ownerChats.has(chat) && approvalChatProblem(chat, [chat]) === null) ? `approval_chat ${why}` : null;
+  }
+
+  /** The answer for a request that waits for an approval nobody was asked for; null when all is well. */
+  function unsentAnswer(res) {
+    if (!/^approval_(?:required|pending)$/.test(res.json?.status) || !unsentRequests.has(res.json.approvalId)) return null;
+    const why = noticesOff(api.cfg);
+    return { status: 409, json: { ok: false, error: `the owner was not asked, so nobody can approve this: ${why
+      ? `${why}. The owner must correct approval_chat or owners of the secrets plugin (if it is the owner's own direct chat, one /secret status from there is enough until the next restart)`
+      : 'the message could not be sent. Try again in 5 minutes'}` } };
+  }
+
   /** Why approval messages ask for the code and not for a swipe, in one line; null when they can be swiped. */
   function swipesOff(cfg) {
-    const why = swipeProblem(cfg, pluginCfg.approval_chat ?? cfg?.defaults?.handoff, canSwipe) ?? swipeRefused;
+    if (noticesOff(cfg)) return null; // nothing is sent at all, and that is said
+    const why = swipeProblem(cfg, approvalChatOf(cfg), canSwipe) ?? swipeRefused;
     return why ? `swipe answers are off, so approval messages ask for the code: ${why}` : null;
   }
 
@@ -302,17 +329,32 @@ function registerImpl(api, testOverrides) {
   /** `notice`: a text, or a broker notice; its `reply` part (an approval request) is for this daemon only. */
   async function sendNoticeToOwner(notice) {
     const item = typeof notice === 'string' ? { text: notice } : notice;
-    const targetChat = pluginCfg.approval_chat ?? api.cfg?.defaults?.handoff;
+    if (item.reply?.expiresAt && Date.now() >= item.reply.expiresAt) {
+      api.log?.('an approval request ended before its message could go out; it was not sent');
+      return true;
+    }
+    const targetChat = approvalChatOf(api.cfg);
     if (!runtimeRef || typeof targetChat !== 'string' || !targetChat) {
       api.log?.('dropped secrets notice: runtime sender or approval_chat is unavailable (refusing LLM notifyOwner fallback)');
       return false;
     }
+    const problem = noticesOff(api.cfg);
+    if (problem !== lastChatProblem) {
+      lastChatProblem = problem;
+      if (problem) api.log?.(`secrets messages are not sent: ${problem}`);
+    }
+    if (problem) {
+      if (item.approvalId) unsentRequests.add(item.approvalId);
+      if (unsentRequests.size > 256) unsentRequests.delete(unsentRequests.values().next().value);
+      return false;
+    }
+    if (item.approvalId) unsentRequests.delete(item.approvalId);
     try {
+      const lang = langForChatKey(api.cfg, targetChat);
       if (!item.reply?.texts) {
-        await runtimeRef.send(targetChat, item.text, { source: null });
+        await runtimeRef.send(targetChat, item.texts?.[lang] ?? item.text, { source: null });
         return true;
       }
-      const lang = langForChatKey(api.cfg, targetChat);
       if (canSwipe && isPrivateChatKey(targetChat) && await sendTracked(targetChat, item, lang)) return true;
       await runtimeRef.send(targetChat, noticeText(item, { lang, swipe: false }), { source: null });
       return true;
@@ -362,7 +404,7 @@ function registerImpl(api, testOverrides) {
 
   async function flushBrokerNotices() {
     if (mode !== 'broker' || !runtimeRef || noticePollInFlight) return;
-    const targetChat = pluginCfg.approval_chat ?? api.cfg?.defaults?.handoff;
+    const targetChat = approvalChatOf(api.cfg);
     if (typeof targetChat !== 'string' || !targetChat) return;
     noticePollInFlight = true;
     try {
@@ -581,6 +623,7 @@ function registerImpl(api, testOverrides) {
     for (const alert of pendingStartupAlerts) {
       localBroker.emitNotice(alert);
     }
+    localBroker.reportTwoFactor();
     if (loginPagesProblem) {
       localBroker.emitNotice({ type: 'login-pages-unusable', text: `Secrets: ${loginPagesProblem}. Each login page asks again.` });
     }
@@ -939,7 +982,7 @@ function registerImpl(api, testOverrides) {
         void cancelLeakedDrops(scan, ctx.key).catch((err) => api.log?.(`drop leak guard error: ${cleanErrorText(err?.message || String(err))}`));
       }
       if (scan.residual) {
-        return { cancel: 'This message held a secret drop link in a form that could not be cut out, so it was not passed to the agent. The drop is being cancelled.' };
+        return { cancel: `This message held a secret link in a form that could not be cut out, so it was not passed to the agent.${scan.candidates.length > 0 ? ' The drop is being cancelled.' : ''}` };
       }
       // A quoted approval message: its code is for the owner, not for the agent.
       const clean = maskApprovalCodes(scan.changed ? scan.masked : ctx.text);
@@ -980,7 +1023,7 @@ function registerImpl(api, testOverrides) {
           timer.abort();
           if (line === null) return false;
           if (line === slow) {
-            if (coreWaits()) await say(slowLine(langForChatKey(api.cfg, pluginCfg.approval_chat ?? api.cfg?.defaults?.handoff)));
+            if (coreWaits()) await say(slowLine(langForChatKey(api.cfg, approvalChatOf(api.cfg))));
             void work.then((late) => late && sendNoticeToOwner(late)).catch((err) => logMetadataOnly('plugin', 'late-swipe-line-failed', err));
           } else {
             await say(line);
@@ -1031,6 +1074,7 @@ function registerImpl(api, testOverrides) {
         await ctx.reply('Permission denied: /secret is restricted to instance owners in private DM chats.');
         return;
       }
+      ownerChats.add(ctx.key);
 
       const tokens = splitTokens(ctx.args);
       if (tokens.some((t) => t.toLowerCase().startsWith('via:tty'))) {
@@ -1048,7 +1092,9 @@ function registerImpl(api, testOverrides) {
           request: async (...args) => {
             const r = await brokerClient.request(...args);
             kickPollIfDown();
-            return r;
+            if (r.status !== 202 || r.json?.status !== 'approval_required') return r;
+            await flushBrokerNotices();
+            return unsentAnswer(r) ?? r;
           },
         };
 
@@ -1076,6 +1122,8 @@ function registerImpl(api, testOverrides) {
           lines.push(...formatMissingSecretsLines(ownerRes));
           const noSwipe = swipesOff(api.cfg);
           if (noSwipe) lines.push(`Note: ${noSwipe}.`);
+          const off = noticesOff(api.cfg);
+          if (off) lines.push(`Warning: approval messages are not sent: ${off}.`);
           await ctx.reply(lines.join('\n'));
           return;
         }
@@ -1181,8 +1229,9 @@ function registerImpl(api, testOverrides) {
             await ctx.reply(`Policy ${parsed.edit.op} failed: ${res.json?.error || res.status}`);
             return;
           }
+          const note = weakDefaultNote(parsed.edit);
           await ctx.reply(res.json.changed
-            ? `Policy updated: ${res.json.changed}. Approval windows start again.\n${res.json.summary}`
+            ? `Policy updated: ${res.json.changed}. Approval windows start again.\n${note ? `${note}\n` : ''}${res.json.summary}`
             : res.json.summary);
           return;
         }
@@ -1610,6 +1659,8 @@ function registerImpl(api, testOverrides) {
         if (res.status === 202 || res.status === 423) {
           await flushBrokerNotices();
         }
+        const unsent = res.status === 202 ? unsentAnswer(res) : null;
+        if (unsent) return ctx.json(unsent.json, unsent.status);
         return ctx.json(res.json, res.status);
       } catch (err) {
         api.log?.(`run route error: ${err?.message || String(err)}`);
