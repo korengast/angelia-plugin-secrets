@@ -465,12 +465,16 @@ async function updateMac({ o, at, cli, facts, script, undoRun, now, status, stat
   }
   const parts = [pluginOld && 'the plugin', commandOld && 'the command for your agents', scriptOld && 'the login script'].filter(Boolean);
   ui.say(`Secrets is set up. This run renews: ${parts.join(', ')}. Your rules, your vault and the routing table stay as they are.`);
+  const oldPolicy = parseAndValidatePolicy(text);
+  if (oldPolicy.vault.keychain_service) {
+    ui.say('Warning: your vault opens by itself after a restart. So every program of your Mac user can read its password in your Keychain, and with it the whole vault, without asking you. '
+      + 'That includes the shell commands of your agents, also in a sandbox. To turn it off, send /secret auto-unlock off in your chat.');
+  }
   if (o.check) {
     ui.say('Nothing was changed (--check).');
     return;
   }
   if (!await ui.yes('Go?')) throw new Stopped();
-  const oldPolicy = parseAndValidatePolicy(text);
   const journal = Journal.start(at.backup, { now: now(), what: 'update' });
   await runSteps({
     ui, journal, signal, undoRun,

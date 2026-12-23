@@ -188,6 +188,7 @@ test('Mac: a newer copy of the plugin renews only the code, and --undo goes back
   const up = await m.go([['Go?', ''], ['Restart Angelia now?', '']]);
   assert.equal(up.code, 0, up.text);
   assert.match(up.text, /renews: the plugin, the login script\./);
+  assert.equal(up.said.filter((l) => /every program of your Mac user can read its password[^]*shell commands of your agents[^]*\/secret auto-unlock off/.test(l)).length, 1);
   const p = loadPolicy(m.policy, { enforceOwnership: false });
   assert.equal(p.approval_levels.default.text, 'window:8h');
   assert.equal(p.vault.keychain_service, 'angelia-secrets', 'a vault that opens by itself still does');
@@ -335,6 +336,7 @@ test('Mac: --undo and an update after /secret auto-unlock was turned off or on i
       const up = await m.go([['Go?', ''], ['Restart Angelia now?', '']]);
       assert.equal(up.code, 0, up.text);
       assert.equal(up.text.includes('and the vault is open'), isOn, up.text);
+      assert.equal(up.text.includes('/secret auto-unlock off'), isOn, up.text);
       assert.equal(Boolean(loadPolicy(m.policy, { enforceOwnership: false }).vault.keychain_service), isOn, what);
       const u1 = await m.go([['Take the setup of', 'y']], ['--undo']);
       assert.equal(u1.code, 0, u1.text);
