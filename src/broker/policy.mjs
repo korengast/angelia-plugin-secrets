@@ -557,9 +557,10 @@ export function parseAndValidatePolicy(rawText, opts = {}) {
   if (doc.vault.unlock === 'unattended' && autoRelockMinutes > 0) {
     throw new Error('policy.vault.auto_relock_minutes requires vault.unlock: "sealed" (unattended vaults cannot auto-reopen once relocked)');
   }
-  const readOnly = doc.vault.read_only ?? false;
+  // An empty value ("read_only:") is null. It must not turn a protection off, so only a key that is not there means false.
+  const { read_only: readOnly = false, require_2fa_for_new_set: require2faForNewSet = false } = doc.vault;
   if (typeof readOnly !== 'boolean') {
-    throw new Error('policy.vault.read_only must be boolean');
+    throw new Error('policy.vault.read_only must be true or false (it is empty, or something else)');
   }
   if (readOnly && doc.vault.backend !== 'kdbx') {
     throw new Error('policy.vault.read_only is only supported when policy.vault.backend is "kdbx"');
@@ -567,9 +568,8 @@ export function parseAndValidatePolicy(rawText, opts = {}) {
   if (readOnly && doc.vault.sync !== undefined && (doc.vault.sync?.kind ?? 'none') !== 'none') {
     throw new Error('policy.vault.read_only requires vault.sync.kind: "none" (a sync pull or push writes the vault file)');
   }
-  const require2faForNewSet = doc.vault.require_2fa_for_new_set ?? false;
   if (typeof require2faForNewSet !== 'boolean') {
-    throw new Error('policy.vault.require_2fa_for_new_set must be boolean');
+    throw new Error('policy.vault.require_2fa_for_new_set must be true or false (it is empty, or something else)');
   }
 
   let sync = { kind: 'none', auto_sync_on_write: false };
@@ -1150,8 +1150,8 @@ function parseApprovalLevels(raw, actions) {
   assertAllowedKeys(raw, APPROVAL_LEVEL_KEYS, 'policy.approval_levels');
   const lvl = (v, label) => Object.freeze(parseApprovalLevel(v, label));
   const out = {
-    default: lvl(raw.default ?? 'window:8h', 'policy.approval_levels.default'),
-    money: lvl(raw.money ?? 'every', 'policy.approval_levels.money'),
+    default: lvl(raw.default === undefined ? 'window:8h' : raw.default, 'policy.approval_levels.default'),
+    money: lvl(raw.money === undefined ? 'every' : raw.money, 'policy.approval_levels.money'),
     money_tags: [...DEFAULT_MONEY_TAGS],
     actions: Object.create(null),
     entries: Object.create(null),
