@@ -142,7 +142,9 @@ test('Mac: the plan says which agents can open the folder, and Enter does not st
   assert.equal(r.code, 0, r.text);
   assert.ok(!/no agent can open/i.test(r.text));
   assert.match(r.text, /An agent with a shell and no sandbox can: it could read it, and change the rules/);
-  assert.match(r.text, /agents can do that: assistant, other, club\./);
+  assert.match(r.text, /agents can do that: assistant, other, club\. Turning the plugin off for a profile does not stop this/);
+  const none = await (await mac(t)).go([], ['--check']);
+  assert.match(none.text, /agents can do that: all \d+ of your profiles\./);
   assert.equal(loadPolicy(m.policy, { enforceOwnership: false }).vault.keychain_service, undefined);
   assert.ok(!existsSync(join(m.home, 'keychain.json')));
 });

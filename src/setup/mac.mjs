@@ -104,7 +104,7 @@ export async function setUpMac(o) {
   ui.say('ok  this Mac has all that the setup needs');
   const open = openOnMac(facts);
   if (o.check) {
-    for (const l of plan({ at, vault: 'a new vault, or your KeePass file', profiles: 'the ones you choose', autoOpen: false, drop: 'tailscale', open })) ui.say(l);
+    for (const l of plan({ at, vault: 'a new vault, or your KeePass file', profiles: 'the ones you choose', autoOpen: false, drop: 'tailscale', open, all: facts.profiles.length })) ui.say(l);
     ui.say('Nothing was changed (--check).');
     return;
   }
@@ -132,7 +132,7 @@ export async function setUpMac(o) {
     await checkTable({ angelia, table, changes, stateDir, config, policy });
 
     ui.say('');
-    for (const l of plan({ at, vault: vault.text, profiles: profiles.map((p) => p.name).join(', '), autoOpen, drop, open })) ui.say(l);
+    for (const l of plan({ at, vault: vault.text, profiles: profiles.map((p) => p.name).join(', '), autoOpen, drop, open, all: facts.profiles.length })) ui.say(l);
     if (!await ui.yes('Go?')) throw new Stopped();
 
     // ---- 3. work ----
@@ -160,12 +160,12 @@ export async function setUpMac(o) {
   lastWords(ui, { existing: vault.kind === 'existing', facts });
 }
 
-function plan({ at, vault, profiles, autoOpen, drop, open }) {
+function plan({ at, vault, profiles, autoOpen, drop, open, all }) {
   return [
     'This is what the setup does:',
     `  1. Vault: ${vault}. ${autoOpen ? 'It opens by itself after a restart (the password goes into your Keychain).' : 'You open it after each restart.'}`,
     `  2. Rules and backup copies in ${at.base}. The file tools of your agents cannot open this folder. An agent with a shell and no sandbox can: it could read it, and change the rules.`,
-    ...(open.length > 0 ? [`     Profiles here whose agents can do that: ${open.join(', ')}.`] : []),
+    ...(open.length > 0 ? [`     Profiles here whose agents can do that: ${open.length === all && all > 1 ? `all ${all} of your profiles` : open.join(', ')}. Turning the plugin off for a profile does not stop this, a sandbox does.`] : []),
     `  3. Installs the plugin in Angelia, and the command angelia-secrets for your agents.`,
     `  4. Profiles that may ask for logins: ${profiles}. You say yes to every login.`,
     `  5. The form for passwords: ${drop === 'tailscale' ? 'on your phone, over Tailscale' : 'only in a browser on this Mac'}.`,
