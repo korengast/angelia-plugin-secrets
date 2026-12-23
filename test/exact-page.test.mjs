@@ -128,6 +128,14 @@ test('page for the message: full host and path, parameters counted, other hosts 
     '?next=@evil.example', '?next=.evil.example', '?next=:x@evil.example/', '?next=evil.example.', '?next=https://evil.example./', '?next=%20evil.example', '?next=%E2%80%AEevil.example', '?next=evil%E2%80%8B.example/x', '?next=//evil%C2%AD.example',
     '?next=evil%E3%80%82example', '?next=evil%EF%BC%8Eexample', '?next=evil%EF%BD%A1example', '?next=%EF%BD%85vil.example', '#next=evil.example', '#/login?next=evil.example', '#a=1&next=@evil.example', '?next=/login%3Fnext%3Devil.example', '?evil.example',
   ]) assert.ok(to(q).includes('evil.example'), `${q}: ${to(q)}`);
+  // A user name in front of the host, and a character where a program can stop reading; plain, in codes, and in codes twice.
+  for (const q of ['user@evil.example', 'site.example@evil.example', 'u:pw@evil.example/x', 'a@b@evil.example', 'a;b@evil.example', 'site.example%00@evil.example', 'evil.example%00', 'evil.example%00.site.example', 'evil.example%00@site.example', 'evil.example%1f/x', 'evil.example%C2%85x', '%01evil.example',
+    '//evil.example%00@site.example', 'https://evil.example%00@site.example/', '//site.example%00@evil.example', '/login?next=a;b@evil.example', 'evil.example%00%zz']) {
+    for (const v of [q, q.replaceAll('%', '%25'), q.replace('@', '%40'), encodeURIComponent(q.replace('@', '%40'))]) assert.ok(to(`?next=${v}`).includes('evil.example'), `${v}: ${to(`?next=${v}`)}`);
+  }
+  assert.ok(to('?user@evil.example').includes('evil.example'));
+  assert.ok(to('?mail=me@evil.example/x').includes('evil.example'), 'no mail address');
+  for (const q of ['?login_hint=me@evil.example', '?username=me%40evil.example', '?next=user@site.example', '?next=site.example%00', '?q=a%00b', '?next=me@']) assert.deepEqual(to(q), [], q);
   assert.ok(show('https://site.example/login;next=evil.example').hosts.includes('evil.example'));
   assert.deepEqual(to('?next=2130706433'), ['127.0.0.1']);
   assert.deepEqual(to('?next=0x7f000001/x'), ['127.0.0.1']);

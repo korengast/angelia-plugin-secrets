@@ -138,7 +138,7 @@ function decodeAll(s) {
       next = decodeURIComponent(v);
     } catch {
       // A bad code somewhere: undo the plain ones, so it cannot cover the rest.
-      next = v.replace(/%([2-7][0-9a-f])/gi, (_, h) => String.fromCharCode(Number.parseInt(h, 16)));
+      next = v.replace(/%([0-7][0-9a-f])/gi, (_, h) => String.fromCharCode(Number.parseInt(h, 16)));
     }
     if (next === v) return v;
     v = next;
@@ -151,12 +151,23 @@ const REDIRECT_NAME = /next|continue|redir|return|ur[il]|goto|target|dest|forwar
 const NUMBER = '(?:0x[0-9a-f]+|[0-9]+)';
 const NUMBER_HOST = new RegExp(`^${NUMBER}(?:\\.${NUMBER}){0,3}$`, 'i');
 
+// Parameters that hold the mail address of the person, which is written like a user name in front of a host.
+const PERSON_NAME = /mail|login_?hint|user|account|identifier|^upn$/i;
+const MAIL_ADDRESS = /^[^\s:/\\?#@\p{Cc}]+@[^\s:/\\?#@\p{Cc}]+$/u;
+
 /**
- * The host of a value without "https://" that some sites put behind it, or null: "evil.example/x". Also behind the
- * name of the site itself, where ".evil.example" and "@evil.example" lead away from it.
+ * The hosts of a value without "https://" that some sites put in front of it: "evil.example/x". Also behind the name
+ * of the site itself, where ".evil.example" and "@evil.example" lead away from it. What stands in front of an "@" is
+ * a user name, and a program can stop reading at a control character, so each part around one counts.
  */
+function bareHosts(value, name, isTopLevel) {
+  if (MAIL_ADDRESS.test(value.trim()) && PERSON_NAME.test(name) && !REDIRECT_NAME.test(name)) return [];
+  const parts = /\p{Cc}/u.test(value) ? [value, ...value.split(/\p{Cc}+/u)] : [value];
+  return parts.map((p) => bareHost(p, name, isTopLevel)).filter((h) => h !== null);
+}
+
 function bareHost(value, name, isTopLevel) {
-  const s = value.trim().replace(/^(?:[.@]+|:[^/\\?#@]*@)/, '');
+  const s = value.trim().replace(/^[^/\\?#]*@/, '').replace(/^\.+/, '');
   const h = /^([\p{L}\p{M}\p{N}_-]+(?:\.[\p{L}\p{M}\p{N}_-]+)*)\.*(?::[0-9]+)?(?=$|[/\\?#])/u.exec(s)?.[1];
   if (!h) return null;
   const parts = h.split('.').length;
@@ -184,6 +195,9 @@ function hostsIn(raw, name, isTopLevel) {
   const hosts = [];
   let unread = false;
   const add = (authority, scheme) => {
+    // A program that stops at a control character does not see an "@" behind it.
+    const cut = authority.search(/\p{Cc}/u);
+    if (cut > 0) add(authority.slice(0, cut), scheme);
     let h = authority.slice(authority.lastIndexOf('@') + 1);
     try {
       h = new URL(`https://${h}`).hostname;
@@ -202,14 +216,14 @@ function hostsIn(raw, name, isTopLevel) {
   for (const m of v.matchAll(/((?:https?:)?[/\\]{2,}|https?:[/\\]?)(?=([^/\\?#]*))/gi)) if (m[2]) add(m[2], /^h/i.test(m[1]) || v.slice(0, m.index).endsWith(':'));
   // "next=evil.example/x": no scheme, but some sites add one. Also in a list of names and values inside this text.
   const values = name === null ? [] : [[name, v]];
-  for (const part of v.split(/[?&;#]/)) {
+  // A ";" can part two parameters, or be in a user name.
+  for (const part of [...v.split(/[?&;#]/), ...(v.includes(';') ? v.split(/[?&#]/) : [])]) {
     const k = part.indexOf('=');
     if (k > 0) values.push([part.slice(0, k), part.slice(k + 1)]);
   }
   for (const [n, value] of values) {
     // A client id is often a host name, and only names the app that asks.
-    const h = /(?:^|[/])client_id$/.test(n) ? null : bareHost(value, n, isTopLevel);
-    if (h) hosts.push(h);
+    if (!/(?:^|[/])client_id$/.test(n)) hosts.push(...bareHosts(value, n, isTopLevel));
   }
   return { hosts, unread };
 }
