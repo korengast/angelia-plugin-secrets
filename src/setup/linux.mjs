@@ -5,7 +5,7 @@
 // Root never runs code that the user "angelia" can change, and never writes through a path of that user:
 // what belongs to that user is read and written by a process of that user.
 
-import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, chmodSync } from 'node:fs';
+import { chownSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, chmodSync } from 'node:fs';
 import { arch, totalmem } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
@@ -128,8 +128,9 @@ export async function setUpLinux(o) {
   // A first setup goes back to the table in the home, which an agent could have changed. An update stays with the one in /etc.
   const isFirst = (j) => j.data.what === 'setup';
   const accepting = acceptOnUndo({
-    ui, cli: oldCli, table: homeTable,
-    sure: async (j) => Boolean(j.data.homeTable) && sha256(await readAsUser(homeTable) ?? '') === j.data.homeTable,
+    ui, cli: oldCli, table: homeTable, as: `, as the user "${USER}"`,
+    // An untouched table goes back without a question, but only its own lines: the code of a plugin can have changed too.
+    oursNow: async (j) => (j.data.tables && sha256(await readAsUser(homeTable) ?? '') === j.data.homeTable ? linesOf(j.data.tables.now, j.data.tables.was) : () => false),
   });
   const undoRun = (j) => undo(j, undoPlan(c, isFirst(j) ? { cli: oldCli, accept: accepting.settle } : { cli: newCli, accept: () => newCli.acceptOurs() }));
   const ask = async (j) => { if (isFirst(j)) await accepting.ask(j); };
@@ -154,9 +155,10 @@ export async function setUpLinux(o) {
   if (!status || !isAlive(Number(status.pid))) throw new NotReady('Angelia does not run. Start it first, and send it a message to see that it answers');
   if (status.config && status.config !== homeTable) throw new NotReady(`Angelia uses the table ${status.config}, and this setup knows only ${homeTable}`);
   const checked = await readAsUser(homeTable);
-  const facts = await readFacts(c);
+  if (checked === null) throw new NotReady(`${homeTable} cannot be read`);
+  const facts = await readFacts(c, checked);
   if (facts.secrets) throw new NotReady('the routing table has the secrets plugin already, set up by hand. Take it out first, or finish it with docs/linux-guide.md');
-  if ((await oldCli.pending()).lines.length > 0) throw new NotReady(`the routing table has changes that you did not accept yet. As the user "${USER}", look at them with "angelia accept --check", then accept them or take them out`);
+  await checkAccepted(c, checked);
   ui.say('ok  this server has all that the setup needs');
   const needsBwrap = await sandboxNeedsHelp(c);
   if (o.check) {
@@ -189,7 +191,7 @@ export async function setUpLinux(o) {
 
     // ---- 3. work, while the old service still runs ----
     const journal = Journal.start(backup, { now: now(), what: 'setup' });
-    let ours;
+    let edit;
     await runSteps({
       ui, journal, signal, undoRun,
       steps: [
@@ -200,11 +202,11 @@ export async function setUpLinux(o) {
           journal.makeDir(P('/etc/angelia-secrets'), 0o750);
           journal.writeFile(P('/etc/angelia-secrets/policy.yaml'), policy, { mode: 0o640 });
         }],
-        ['the routing table, now in /etc/angelia', async () => { ours = await writeEtcTable(c, journal, { facts, chat, boxed, checked }); }],
+        ['the routing table, now in /etc/angelia', async () => { edit = await writeEtcTable(c, journal, { facts, chat, boxed, checked }); }],
         ['the vault service and the login browser', () => installBroker(c, journal, vault)],
         ['the plugin', () => installPlugin(c, journal)],
         ['your profiles may reach the vault service', () => openSockets(c, journal, profiles.map((p) => byName.get(p.name)))],
-        ['accepted, and the profiles know the new rules', () => acceptAll(c, journal, { also: boxed, ours })],
+        ['accepted, and the profiles know the new rules', () => acceptAll(c, journal, { also: boxed, ...edit })],
         ['Tailscale lets the vault service show its form', () => setOperator(c, journal)],
         ['Playwright, for your agents', () => installPlaywright(c, journal)],
         ['Angelia', () => changeService(c, journal, status.pid)],
@@ -249,17 +251,44 @@ function lastWords(ui, profiles, existing, facts) {
 // ---- checks and questions ----
 
 /** Read by a node of the user: this runs the user's own Angelia, which root must not do. */
-async function readFacts({ asUser, homeTable }) {
+async function readFacts({ asUser, homeTable }, text) {
   const link = (await asUser('/bin/sh', ['-c', 'readlink -f "$(command -v angelia)"'])).out.trim();
   const at = link.endsWith('/dist/cli/cli.js') ? link.slice(0, -'/dist/cli/cli.js'.length) : null;
   if (!at) throw new NotReady('the program "angelia" is not where this setup expects it (installed with npm)');
-  const r = await asUser('/usr/bin/node', ['--input-type=module', '-', 'facts', at, homeTable], { input: readFileSync(new URL('table-tool.mjs', import.meta.url), 'utf8') });
+  const r = await asUser('/usr/bin/node', ['--input-type=module', '-', 'facts', at, homeTable], {
+    input: `globalThis.setupTable = ${JSON.stringify(text)};\n${readFileSync(new URL('table-tool.mjs', import.meta.url), 'utf8')}`,
+  });
   try {
     if (r.code !== 0) throw new Error(lastLine(r));
     return JSON.parse(r.out);
   } catch (err) {
     throw new NotReady(`the routing table does not load: ${err.message}. Correct it first (angelia check-config)`);
   }
+}
+
+/**
+ * Is each line of `text` accepted? Angelia looks at a copy that only root can change, so an agent cannot show it
+ * another table than the one that the setup goes on with.
+ */
+async function checkAccepted({ ui, P, who, asUser, oldCli }, text) {
+  const dir = mkdtempSync(P('/run/angelia-secrets-setup-'));
+  let lines;
+  try {
+    const copy = join(dir, 'routing.yaml');
+    writeFileWhole(copy, text, { mode: 0o640, uid: 0, gid: who.gid });
+    if (process.getuid?.() === 0) chownSync(dir, 0, who.gid);
+    chmodSync(dir, 0o750);
+    ({ lines } = await angeliaCli((args, opts) => asUser('angelia', args, { ...opts, table: copy })).pending());
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  if (lines.length === 0) return;
+  if ((await oldCli.pending()).lines.length === 0) {
+    ui.say('The setup moves the routing table to another folder. There, this would be different from what you accepted:');
+    for (const l of lines) ui.say(`  ${l}`);
+    throw new NotReady('the routing table cannot move yet. Is it a path that starts at the folder of the table? Write it in full, from "/", then run: angelia accept. If it is anything else, a program changed the table at this moment: look at it first');
+  }
+  throw new NotReady(`the routing table has changes that you did not accept yet. As the user "${USER}", look at them with "angelia accept --check", then accept them or take them out`);
 }
 
 /** @returns {Promise<string[]>} the profiles that get the sandbox */
@@ -388,7 +417,6 @@ async function writeEtcTable({ P, readAsUser, asUser, homeTable, etcTable, who }
   const text = await readAsUser(homeTable);
   if (text === null) throw new Error(`${homeTable} cannot be read`);
   if (text !== checked) throw new Error(`${homeTable} was changed while the setup ran. Look at the change (angelia accept --check), then run the setup again`);
-  journal.data.homeTable = sha256(text);
   const yaml = yamlOf(P);
   const raw = yaml.parse(text);
   const changes = [];
@@ -411,8 +439,21 @@ async function writeEtcTable({ P, readAsUser, asUser, homeTable, etcTable, who }
   );
   journal.makeDir(dirname(P(etcTable)), 0o755);
   const table = editTable(yaml, text, changes);
+  const now = yaml.parse(table);
+  // For an undo: what the table in the home has, with the values that a role or a default gives.
+  const was = structuredClone(raw);
+  for (const p of facts.profiles.filter((x) => boxed.includes(x.name))) {
+    was.profiles[p.name].sandbox ??= p.sandbox;
+    was.profiles[p.name].permission_mode ??= p.mode;
+  }
+  Object.assign(journal.data, { homeTable: sha256(text), tables: { was, now } });
   journal.writeFile(P(etcTable), table, { mode: 0o640, uid: 0, gid: who.gid });
-  return linesOf(changes, yaml.parse(table));
+  return {
+    ours: linesOf(raw, now),
+    unchanged: () => {
+      if (readFileSync(P(etcTable), 'utf8') !== table) throw new Error(`${etcTable} was changed while the setup ran. Look at the change, then run the setup again`);
+    },
+  };
 }
 
 const unitFile = (u) => `/etc/systemd/system/${u}`;
@@ -488,12 +529,12 @@ async function openSockets({ readAsUser, writeAsUser }, journal, profiles) {
   }
 }
 
-async function acceptAll({ newCli }, journal, { also = [], ours = undefined } = {}) {
+async function acceptAll({ newCli }, journal, { also = [], ours = undefined, unchanged = undefined } = {}) {
   // Only a table that does not load is an error here. Before the accept, check-config also warns that the plugin
   // is not loaded, or "failed to load": that is normal, and the accept is the step that is missing.
   await newCli.must(['check-config']);
   const op = journal.add({ op: 'accept', compiled: [] });
-  await newCli.acceptOurs(ours);
+  await newCli.acceptOurs(ours, unchanged);
   await newCli.compile({ also, before: (names) => { op.compiled = names; journal.save(); } });
 }
 
@@ -596,11 +637,11 @@ function undoPlan({ P, sys, must, asUser, readAsUser, writeAsUser, homeTable, et
       const units = find(journal, 'units');
       if (units) await must('/usr/bin/systemctl', ['daemon-reload']);
       if (units?.had) await quiet('/usr/bin/systemctl', ['try-restart', 'angelia-secrets.service', ...(units.login === false ? [] : ['angelia-login-browser.service'])]);
-      if (find(journal, 'accept')) await accept(journal);
+      return find(journal, 'accept') ? accept(journal) : null;
     },
     after: async (journal) => {
       const accepted = find(journal, 'accept');
-      if (accepted) await cli.compile({ also: accepted.compiled });
+      if (accepted && !journal.data.unaccepted) await cli.compile({ also: accepted.compiled });
       if (find(journal, 'service')) await asUser('/usr/bin/systemctl', ['--user', 'restart', 'angelia'], { timeoutMs: 180_000 });
       if (find(journal, 'restart')) await must('/usr/bin/systemctl', ['restart', 'angelia'], { timeoutMs: 180_000 });
     },

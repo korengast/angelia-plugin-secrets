@@ -224,7 +224,7 @@ const COMMON = {
 /**
  * Undoes a run, the last change first. Then `settle` runs once (for example: accept the old table), the folder
  * of the run goes, and `after` runs (what must see the disk without it). A change that went back is not touched again
- * by a later try. `aside`: files that go to another name when they were changed after the setup, each with what to tell the owner.
+ * by a later try. A text that `settle` returns is told to the owner too. `aside`: files that go to another name when they were changed after the setup, each with what to tell the owner.
  * @param {Journal} journal
  * @param {{ handlers?: Record<string, (op: any, ctx: any) => any>, aside?: Record<string, (kept: string) => string>,
  *   settle?: (journal: Journal) => Promise<any>, after?: (journal: Journal) => Promise<any> }} [opts]
@@ -252,7 +252,8 @@ export async function undo(journal, { handlers = {}, aside = {}, settle, after }
     }
   }
   try {
-    await settle?.(journal);
+    const note = await settle?.(journal);
+    if (note) notes.push(note);
   } catch (err) {
     failed = true;
     notes.push(String(err?.message ?? err));

@@ -26,6 +26,7 @@ import { removeOldTest, setUpTailscale } from './tailscale.mjs';
 
 /** HOME: the tool finds the login Keychain through it. */
 const clean = (home) => ({ PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: home });
+const CHANGED = 'the routing table was changed while the setup ran. Look at the change (angelia accept --check), then run the setup again';
 const sh = (s) => `'${s.replaceAll("'", "'\\''")}'`;
 
 /**
@@ -81,7 +82,7 @@ export async function setUpMac(o) {
     ui, cli, table,
     ours: (journal) => {
       const op = journal.data.ops.find((x) => x.op === 'table');
-      return op ? linesOf(op.changes.map(reversed), angelia.loadConfigText(op.undone ? readFileSync(op.path, 'utf8') : op.before, op.path)) : () => false;
+      return op ? linesOf(angelia.yaml.parse(editTable(angelia.yaml, op.before, op.changes)), angelia.yaml.parse(op.before)) : () => false;
     },
   });
   const undoRun = async (j) => {
@@ -94,7 +95,7 @@ export async function setUpMac(o) {
     // Angelia's rules name what is in its folder, so they are written when the setup's own folder is gone.
     after: async (journal) => {
       const accept = journal.data.ops.find((x) => x.op === 'accept');
-      if (accept) await cli.compile({ also: accept.compiled });
+      if (accept && !journal.data.unaccepted) await cli.compile({ also: accept.compiled });
       if (did(journal, 'restart')) await cli.must(['restart'], { timeoutMs: 180_000 });
     },
   });
@@ -103,7 +104,9 @@ export async function setUpMac(o) {
   if (!o.check) await finishOldRun(ui, at.backup, undoRun, accepting.ask);
   if (o.undoOnly) return undoLast(ui, at.backup, undoRun, accepting.ask);
 
-  const facts = readFacts(angelia, table);
+  // Read once: the questions, the edit and the lines that the setup accepts all come from this text.
+  const checked = readFileSync(table, 'utf8');
+  const facts = readFacts(angelia, table, checked);
   const waiting = await cli.pending();
   if (waiting.lines.length > 0) throw new NotReady('the routing table has changes that you did not accept yet. Look at them with "angelia accept --check", then accept them or take them out');
   if (!chromeApps.some((p) => existsSync(p))) throw new NotReady('Google Chrome is not installed: https://www.google.com/chrome/');
@@ -140,7 +143,7 @@ export async function setUpMac(o) {
       ...[at.base, ...(vault.kind === 'existing' ? [dirname(vault.path)] : [])].map((p) => ({ add: ['defaults', 'private_paths'], value: p })),
       { set: ['plugins', PLUGIN_ID], value: { enabled: true, config } },
     ];
-    await checkTable({ angelia, table, changes, stateDir, config, policy });
+    const edited = await checkTable({ angelia, table, checked, changes, stateDir, config, policy });
 
     ui.say('');
     for (const l of plan({ at, vault: vault.text, profiles: profiles.map((p) => p.name).join(', '), autoOpen, drop, open, all: facts.profiles.length })) ui.say(l);
@@ -160,8 +163,10 @@ export async function setUpMac(o) {
           journal.writeFile(at.script, script, { mode: 0o700 });
           journal.writeFile(at.policy, policy, { mode: 0o600 });
         }],
-        ['the routing table', () => writeTable({ journal, angelia, table, changes })],
-        ['accepted, and the profiles know the new rules', () => acceptAll(journal, cli, linesOf(changes, angelia.loadConfigText(readFileSync(table, 'utf8'), table)))],
+        ['the routing table', () => writeTable({ journal, angelia, table, checked, edited, changes })],
+        ['accepted, and the profiles know the new rules', () => acceptAll(journal, cli, linesOf(angelia.yaml.parse(checked), angelia.yaml.parse(edited)), () => {
+          if (readFileSync(table, 'utf8') !== edited) throw new Error(CHANGED);
+        })],
         ['Angelia', () => restart({ ui, journal, cli, stateDir, oldPid: status.pid, wantOpen: autoOpen, waitMs: o.waitMs })],
       ],
     });
@@ -197,25 +202,28 @@ function lastWords(ui, { existing, facts }) {
   ui.say('  At the first login, macOS asks if Angelia may control Chrome. Click Allow.');
 }
 
-function readFacts(angelia, table) {
+function readFacts(angelia, table, text) {
   try {
-    return tableFacts(angelia.loadConfigText(readFileSync(table, 'utf8'), table), angelia.CORE_FEATURES);
+    return tableFacts(angelia.loadConfigText(text, table), angelia.CORE_FEATURES);
   } catch (err) {
     throw new NotReady(`the routing table does not load: ${err.message}. Correct it first (angelia check-config)`);
   }
 }
 
-/** The table with the changes, checked by Angelia and by the plugin itself, before anything is written. */
-async function checkTable({ angelia, table, changes, stateDir, config, policy }) {
+/** The table with the changes, checked by Angelia and by the plugin itself, before anything is written. Returns its text. */
+async function checkTable({ angelia, table, checked, changes, stateDir, config, policy }) {
   let cfg;
+  let text;
   try {
-    cfg = angelia.loadConfigText(editTable(angelia.yaml, readFileSync(table, 'utf8'), changes), table);
+    text = editTable(angelia.yaml, checked, changes);
+    cfg = angelia.loadConfigText(text, table);
   } catch (err) {
     throw new NotReady(`the routing table cannot take the plugin: ${err.message}`);
   }
   // policy_path does not exist yet, so the policy goes in as data.
   const errors = await checkSecretsConfig(cfg, stateDir, config, { platform: 'darwin', policy: parseAndValidatePolicy(policy), uid: 501 });
   if (errors.length > 0) throw new NotReady(errors[0]);
+  return text;
 }
 
 // ---- the vault ----
@@ -359,14 +367,12 @@ function installCommand({ journal, at, node }) {
 }
 
 /** Under Angelia's own lock, and only when the table is still the one that was read. */
-function writeTable({ journal, angelia, table, changes }) {
-  const before = readFileSync(table);
-  const text = editTable(angelia.yaml, before.toString('utf8'), changes);
-  angelia.loadConfigText(text, table);
-  journal.add({ op: 'table', path: table, before: before.toString('utf8'), after: sha256(Buffer.from(text)), changes });
+function writeTable({ journal, angelia, table, checked, edited, changes }) {
+  if (readFileSync(table, 'utf8') !== checked) throw new Error(CHANGED);
+  journal.add({ op: 'table', path: table, before: checked, after: sha256(Buffer.from(edited)), changes });
   angelia.withTableLock(table, 'setting up the secrets plugin', () => {
-    if (!readFileSync(table).equals(before)) throw new Error('the routing table was changed at the same moment; run the setup again');
-    angelia.writeTable(table, text);
+    if (readFileSync(table, 'utf8') !== checked) throw new Error(CHANGED);
+    angelia.writeTable(table, edited);
   });
 }
 
@@ -388,9 +394,9 @@ function undoTable(op, angelia) {
   });
 }
 
-async function acceptAll(journal, cli, ours) {
+async function acceptAll(journal, cli, ours, unchanged) {
   const op = journal.add({ op: 'accept', compiled: [] });
-  await cli.acceptOurs(ours);
+  await cli.acceptOurs(ours, unchanged);
   await cli.compile({ before: (names) => { op.compiled = names; journal.save(); } });
 }
 

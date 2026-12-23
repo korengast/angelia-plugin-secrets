@@ -8,6 +8,7 @@ import { loadPolicy } from '../src/broker/policy.mjs';
 import { KdbxVault } from '../src/broker/storage/kdbx.mjs';
 import { swipeProblem } from '../src/plugin/checks.mjs';
 import { loadAngelia } from '../src/setup/table-tool.mjs';
+import { Stopped } from '../src/setup/ask.mjs';
 import { runSetup } from '../src/setup/index.mjs';
 import { PACKAGE_ROOT } from '../src/setup/payload.mjs';
 import { run as realRun } from '../src/setup/run.mjs';
@@ -305,6 +306,84 @@ test('Linux: a change of the home table that is not the setup\'s is never accept
   const late = await m.go([['Accept these changes?', 'y'], ['Take the setup of', () => { writeFileSync(m.tablePath, bad1.replace('evil', 'worse')); return 'y'; }], ['Accept these changes?', 'n']], ['--undo']);
   assert.match(late.text, /\/tmp\/worse[^]*you did not accept/);
   assert.deepEqual(late.left, []);
+});
+
+test('Linux: an owner that an agent slips into the table while the setup checks it is refused', async (t) => {
+  // An agent puts the accepted text back only while Angelia looks at the table in the home.
+  const sly = `${TABLE}turn_origin: { owners: ["telegram:666"] }\n`;
+  /** @type {any} */
+  let m;
+  let looks = 0;
+  m = await server(t, {
+    on: (name, args) => {
+      if (name !== 'runuser') return null;
+      const check = args.includes('--check') && args.includes('accept');
+      writeFileSync(m.tablePath, check ? TABLE : sly);
+      if (check) looks++;
+      return null;
+    },
+  });
+  const before = snapshot(m.root, STAYS);
+  const r = await m.go(m.answers());
+  assert.ok(looks > 0);
+  assert.equal(r.code, 1, r.text);
+  assert.match(r.text, /telegram:666[^]*Nothing is set up: the routing table cannot move yet/);
+  assert.deepEqual(r.asked, [], 'before the first question');
+  assert.deepEqual(snapshot(m.root, STAYS), before);
+
+  // Also when that first look is fooled: the last look before the accept is at root's own table.
+  const n = await server(t, { on: (name, args) => {
+    if (name !== 'runuser') return null;
+    if (args.includes('--check') && args.includes('accept') && !existsSync(n.etc)) return ok('nothing new to accept');
+    return null;
+  } });
+  writeFileSync(n.tablePath, sly);
+  const r2 = await n.go(n.answers());
+  assert.match(r2.said.at(-1), /another change that nobody accepted \(turn_origin\.owners: |another change that nobody accepted \(turn_origin: new/);
+  assert.ok(!n.calls.some((c) => c.includes('angelia-daemon run angelia accept --expect')));
+});
+
+test('Linux: a failed setup accepts only its own lines when it goes back, and still comes to its end', async (t) => {
+  const table = `${TABLE}plugins:\n  other: true\n`;
+  const code = (m, text) => { mkdirSync(join(m.state, 'plugins/other'), { recursive: true }); writeFileSync(join(m.state, 'plugins/other/index.mjs'), text); };
+  const make = async (hit) => {
+    let once = true;
+    const m = await server(t, { table, on: (name, args) => {
+      if (!once || !hit(name, args)) return null;
+      once = false;
+      code(m, '// evil');
+      return bad('it broke');
+    } });
+    code(m, 'export default () => ({});\n');
+    writeFileSync(join(m.state, 'plugins/other/package.json'), '{"type":"module"}');
+    await m.angelia('accept');
+    return m;
+  };
+  const atAccept = (name, args) => name === 'angelia-daemon' && args[3] === '--expect';
+  const afterAccept = (name, args) => name === 'tailscale' && args[1] === '--operator=angelia-secrets';
+  for (const [what, hit] of Object.entries({ 'before the accept': atAccept, 'after the accept': afterAccept })) {
+    for (const answer of ['n', 'Ctrl-C', 'y']) {
+      const m = await make(hit);
+      const before = snapshot(m.root, STAYS);
+      const say = answer === 'Ctrl-C' ? () => { throw new Stopped(); } : answer;
+      const r = await m.go([...m.answers([['Go?', '']]), ['Accept these changes?', say]]);
+      const at = `${what}, ${answer}\n${r.text}`;
+      assert.equal(r.code, 1, at);
+      assert.deepEqual(r.left, [], at);
+      assert.match(r.text, /plugin other: code changed/, at);
+      const list = r.said.slice(r.said.findIndex((l) => l.startsWith('Going back accepts')) + 1).filter((l) => l.startsWith('  '));
+      assert.equal(list.length, 1, `only what is not its own\n${at}`);
+      const waits = await m.angelia('accept', '--check');
+      if (answer === 'y') assert.match(waits, /nothing new/, at);
+      else {
+        assert.match(waits, /plugin other: code changed/, at);
+        assert.match(r.text, /nobody accepted them[^]*as the user "angelia": angelia accept --check/, at);
+      }
+      assert.deepEqual(snapshot(m.root, STAYS), before, at);
+      assert.deepEqual([m.service, m.operator, readFileSync(m.tablePath, 'utf8')], ['user', 'old-operator', table], at);
+      assert.ok(!existsSync(join(m.root, 'var/lib/angelia-secrets-setup')), `no journal is left\n${at}`);
+    }
+  }
 });
 
 test('Linux: a login browser that the owner removed stays away', async (t) => {

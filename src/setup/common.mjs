@@ -104,15 +104,16 @@ function stillRuns({ pid, started }) {
 
 /**
  * The accept of an undo. `ask` comes before the first change: it shows what the undo will accept, and stops without a
- * yes. `settle` accepts that, and asks again when something else is there by then.
- * @param {{ ui: any, cli: any, table: string, ours?: (journal: Journal) => (line: string) => boolean, sure?: (journal: Journal) => Promise<boolean> }} o
- *   ours: the lines that need no question; sure: the setup failed right now, and nobody changed the table meanwhile
+ * yes. `settle` accepts that, and asks again when something else is there by then. When the setup failed right now, there
+ * was no `ask`: without a yes (or a terminal) the undo still ends, and `settle` returns what the owner has to look at.
+ * @param {{ ui: any, cli: any, table: string, as?: string, ours?: (journal: Journal) => (line: string) => boolean,
+ *   oursNow?: (journal: Journal) => ((line: string) => boolean) | Promise<(line: string) => boolean> }} o
+ *   ours: the lines that need no question; oursNow: the same when the setup failed right now; as: who runs angelia
  */
-export function acceptOnUndo({ ui, cli, table, ours = () => () => false, sure = async () => false }) {
+export function acceptOnUndo({ ui, cli, table, as = '', ours = () => () => false, oursNow = ours }) {
   const seen = new Map();
   const did = (journal) => journal.data.ops.some((x) => x.op === 'accept');
-  const agree = async (journal, lines) => {
-    const mine = ours(journal);
+  const agree = async (journal, lines, mine) => {
     const open = lines.filter((l) => !isPluginCode(l) && !mine(l) && !seen.get(journal.dir)?.includes(l));
     if (open.length > 0) {
       ui.say(`Going back accepts these changes of the routing table ${table}. An agent could have written some of them, so read each one:`);
@@ -123,14 +124,27 @@ export function acceptOnUndo({ ui, cli, table, ours = () => () => false, sure = 
   };
   return {
     ask: async (journal) => {
-      if (did(journal)) await agree(journal, (await cli.pending()).lines);
+      if (did(journal)) await agree(journal, (await cli.pending()).lines, ours(journal));
     },
     settle: async (journal) => {
-      if (!did(journal)) return;
+      if (!did(journal)) return null;
       const { lines, fingerprint } = await cli.pending();
-      if (lines.length === 0) return;
-      if (seen.has(journal.dir) || !await sure(journal)) await agree(journal, lines);
+      if (lines.length === 0) return null;
+      if (seen.has(journal.dir)) {
+        await agree(journal, lines, ours(journal));
+      } else {
+        const mine = await oursNow(journal);
+        try {
+          await agree(journal, lines, mine);
+        } catch (err) {
+          if (!(err instanceof Stopped)) throw err;
+          journal.data.unaccepted = true;
+          return `Changes wait that are not from this setup, and nobody accepted them, so Angelia does not use them. To see them${as}: angelia accept --check. `
+            + 'Correct what is not yours, then run: angelia accept. After it, "angelia compile --check" says if a profile needs new rules';
+        }
+      }
       await cli.must(['accept', '--expect', fingerprint]);
+      return null;
     },
   };
 }

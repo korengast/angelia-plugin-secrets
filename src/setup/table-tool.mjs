@@ -3,7 +3,6 @@
 // node of the user that owns the table (root never runs code that this user can change).
 
 import { createRequire } from 'node:module';
-import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -96,9 +95,10 @@ export function editTable(yaml, text, changes) {
 }
 
 // As a program: node --input-type=module - facts <root of Angelia> <table>
+// The text of the table is in front of this program (setupTable), so that it is the one that the setup checks and edits.
 if (process.argv[2] === 'facts' && process.argv.length === 5) {
   const angelia = await loadAngelia(process.argv[3]);
   const table = process.argv[4];
-  const facts = tableFacts(angelia.loadConfigText(readFileSync(table, 'utf8'), table), angelia.CORE_FEATURES);
+  const facts = tableFacts(angelia.loadConfigText(/** @type {any} */ (globalThis).setupTable, table), angelia.CORE_FEATURES);
   process.stdout.write(`${JSON.stringify({ home: homedir(), ...facts })}\n`);
 }

@@ -39,23 +39,31 @@ const cfg = loadConfigText(readFileSync(process.env.ANGELIA_CONFIG, 'utf8'));
 const file = join(state, 'compiled/table/accepted.json');
 const hash = (s) => createHash('sha256').update(s).digest('hex').slice(0, 16);
 const tree = (d) => readdirSync(d, { recursive: true }).sort().map((n) => (statSync(join(d, n)).isFile() ? n + hash(readFileSync(join(d, n))) : n)).join();
-const code = () => (cfg.plugins?.secrets && existsSync(join(state, 'plugins/secrets')) ? hash(tree(join(state, 'plugins/secrets'))) : null);
-const now = { table: cfg, code: code() };
+const ids = Object.keys(cfg.plugins ?? {}).filter((id) => cfg.plugins[id] && existsSync(join(state, 'plugins', id)));
+const now = { table: cfg, code: Object.fromEntries(ids.map((id) => [id, hash(tree(join(state, 'plugins', id)))])) };
 const acc = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : now;
 const lines = [];
+// The words of the real one (dist/instance/accepted.js and dist/plugin/pins.js).
 const j = (v) => JSON.stringify(v);
-for (const k of new Set([...Object.keys(acc.table), ...Object.keys(cfg)])) {
-  if (j(acc.table[k]) === j(cfg[k])) continue;
-  if (k === 'defaults') lines.push('defaults.private_paths: ' + (j(cfg.defaults?.private_paths) ?? 'removed'));
-  else if (k === 'plugins') lines.push('plugins.secrets: ' + (cfg.plugins?.secrets ? 'new' : 'removed'));
-  else if (k === 'turn_origin') lines.push('turn_origin: ' + (cfg.turn_origin ? 'new' : 'removed'));
-  else if (k === 'profiles') {
-    for (const n of Object.keys(cfg.profiles)) for (const f of new Set([...Object.keys(cfg.profiles[n]), ...Object.keys(acc.table.profiles[n] ?? {})])) {
-      if (j(cfg.profiles[n][f]) !== j(acc.table.profiles[n]?.[f])) lines.push('profiles.' + n + '.' + f + ': ' + (j(cfg.profiles[n][f]) ?? 'removed'));
-    }
-  } else lines.push(k + ': changed');
-}
-if (now.code !== acc.code && now.code) lines.push('plugin secrets: code changed (sha256 ' + now.code + ')');
+const isObj = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+const walk = (a, b, path) => {
+  if (j(a) === j(b)) return;
+  const at = (k) => (path ? path + '.' : '') + k;
+  if (isObj(a) && isObj(b)) { for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) walk(a[k], b[k], at(k)); return; }
+  if (a === undefined && isObj(b)) { lines.push(path + ': new'); for (const k of Object.keys(b)) walk(undefined, b[k], at(k)); return; }
+  if (a === undefined) { lines.push(path + ': ' + j(b)); return; }
+  if (b === undefined) { lines.push(path + ': removed'); return; }
+  if (Array.isArray(a) && Array.isArray(b) && [...a, ...b].every((x) => typeof x !== 'object')) {
+    const parts = [...b.filter((x) => !a.includes(x)).map((x) => '+ ' + j(x)), ...a.filter((x) => !b.includes(x)).map((x) => '- ' + j(x))];
+    if (parts.length) { lines.push(path + ': ' + parts.join(', ')); return; }
+  }
+  lines.push(path + ': ' + j(a) + ' → ' + j(b));
+};
+// Its defaults that the setup meets: these are there also when the table does not name them.
+const full = (t) => ({ ...t, defaults: { private_paths: [], ...t.defaults }, ...(t.turn_origin ? { turn_origin: { owners: [], ...t.turn_origin } } : {}),
+  profiles: Object.fromEntries(Object.entries(t.profiles).map(([n, p]) => [n, { permission_mode: 'acceptEdits', ...p, cwd: String(p.cwd).replace('~', process.env.HOME) }])) });
+walk(full(acc.table), full(cfg), '');
+for (const [id, h] of Object.entries(now.code)) if (acc.code[id] !== h) lines.push('plugin ' + id + ': code ' + (acc.code[id] ? 'changed' : 'not accepted yet') + ' (sha256 ' + h.slice(0, 12) + ')');
 const rules = (n) => j([cfg.defaults?.private_paths ?? [], cfg.profiles[n]]);
 const compiled = (n) => join(state, 'compiled', n + '.json');
 if (cmd === 'check-config') console.log((lines.length ? 'warning: plugins.secrets: failed to load and would be disabled (not accepted)\\n' : '') + 'ok');

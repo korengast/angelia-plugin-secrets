@@ -44,12 +44,14 @@ export function angeliaCli(call) {
     /**
      * Accepts the setup's own changes (and the plugin's code), or fails: somebody else's change is never accepted here.
      * @param {(line: string) => boolean} [ours]
+     * @param {() => any} [unchanged] throws when the table is not the one that the setup wrote
      */
-    async acceptOurs(ours = () => false) {
+    async acceptOurs(ours = () => false, unchanged = () => {}) {
       const { lines, fingerprint } = await cli.pending();
       if (lines.length === 0) return;
       const other = lines.find((l) => !isPluginCode(l) && !ours(l));
       if (other) throw new Error(`the routing table has another change that nobody accepted (${other.slice(0, 120)})`);
+      await unchanged();
       await must(['accept', '--expect', fingerprint]);
     },
     /** Writes the rules again for each profile that is out of date. `also`: these in any case. `before` gets the names. */
