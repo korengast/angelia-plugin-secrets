@@ -205,9 +205,16 @@ function render(lang, r) {
 // Messages to the owner that are no request: { text, texts } for emitNotice. `text` is the English one.
 const both = (en, he) => ({ text: en, texts: { en, he: `${RTL}${he}` } });
 
+const clean = (s) => iso(String(s).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?').replaceAll('`', "'").slice(0, 128));
+
+/** A login was refused for the port in the address of its vault entry. The agent gets only the common answer. */
+export function entryPortNotice({ title, port }) {
+  return both(`Secrets: the entry ${clean(title)} was not used. Its address has port ${port}, and logins work only on the standard port (443). If the login page is on the standard port, take the port out of the address in the entry.`,
+    `כספת: הרשומה ${clean(title)} לא שימשה. בכתובת שלה יש פורט ${port}, וכניסות עובדות רק בפורט הרגיל (443). אם עמוד הכניסה הוא בפורט הרגיל, מחק את הפורט מהכתובת שברשומה.`);
+}
+
 /** A new passkey or authenticator app can approve from now on. */
 export function newFactorNotice({ passkey, label, id = '' }) {
-  const clean = (s) => iso(String(s).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?').slice(0, 64));
   const name = `${clean(label)}${id ? ` (id ${clean(id)})` : ''}`;
   return both(`Secrets: a new ${passkey ? 'passkey' : 'authenticator app'} was added for 2FA: ${name}. It can approve requests from now on. If this was not you, send /secret lock and check the server.`,
     `כספת: ${passkey ? 'נוסף מפתח גישה (passkey) חדש' : 'נוספה אפליקציית קודים חדשה'} ל-2FA: ${name}. מעכשיו אפשר לאשר איתו בקשות. אם זה לא אתה, שלח ${iso('/secret lock')} ובדוק את השרת.`);

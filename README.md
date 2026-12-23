@@ -214,7 +214,7 @@ vault:
 
 **Which page hosts fit an entry.**
 
-- The entry URL's host (`www.` ignored) and its subdomains, https only: an entry for `example.com` also fits `login.example.com`, never `evilexample.com`. An entry for `login.example.com` does not fit `example.com`.
+- The entry URL's host (`www.` ignored) and its subdomains, https only: an entry for `example.com` also fits `login.example.com`, never `evilexample.com`. An entry for `login.example.com` does not fit `example.com`. Logins work only on port 443: an address with another port (`https://nas.example.com:8443`) fits no page, and the owner gets a message that says so.
 - No subdomains below a public suffix (`co.il`, `co.kr`) or a shared host where anybody can get a name (`github.io`, `wordpress.com`, `zendesk.com`, `*.amazonaws.com`, and so on). There an entry fits only its exact host; add a login page such as `app.netlify.com` as a host alias. The rules are the full Public Suffix List (ICANN and private; `vendor/public-suffixes.txt`, MPL-2.0, version in the file) plus a short hand list in `src/broker/entry-select.mjs` and `chrome_login.py`. Update the list with `node scripts/build-public-suffixes.mjs`, then run the setup again.
 - When the list is missing or damaged, no entry fits a subdomain, only its exact hosts; `check-config` and the log say so. A `chrome_login.py` copied by hand has no list inside, so it does the same: let the setup command install it.
 - **Level `none` runs without asking only on the entry's own exact host** (URL host or `AngeliaHosts`). On a subdomain or an alias host it asks once per page host and then keeps that approval for 8 hours (`window:8h`), whatever the default level is.

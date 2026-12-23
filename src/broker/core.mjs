@@ -38,7 +38,7 @@ import {
   parseEntryRef,
   parseAndValidatePolicy,
 } from './policy.mjs';
-import { AUTO_ENTRY, entryUrlHost, gatesForLevel, hostFit, isExactFit, isTopLevelDomain, isValidHostArg, levelForLogin, parseApprovalLevel, resolveApprovalLevel, stricterLevel } from './entry-select.mjs';
+import { AUTO_ENTRY, entryUrlHost, portThatBlocks, gatesForLevel, hostFit, isExactFit, isTopLevelDomain, isValidHostArg, levelForLogin, parseApprovalLevel, resolveApprovalLevel, stricterLevel } from './entry-select.mjs';
 import { pageCheckState } from './login-script.mjs';
 import { LoginPageStore, argsAuditText, pageAuditText, pageForMessage, parseLoginPage } from './login-pages.mjs';
 import { codeIsLate, runWebLogin, parseLoginAddress } from './web-login.mjs';
@@ -52,7 +52,7 @@ import { assertAbsoluteSafePath, readFileSafe, resolveUserIds, verifyParentDirSa
 import { sanitizeGDriveError } from './storage/sync-gdrive.mjs';
 import { zeroBuffer } from './storage/vault.mjs';
 import { DropServer } from './web/drop-server.mjs';
-import { newFactorNotice } from './approval-text.mjs';
+import { entryPortNotice, newFactorNotice } from './approval-text.mjs';
 import { TunnelManager } from './web/tunnels.mjs';
 import { logMetadataOnly } from './security/fs-safe.mjs';
 
@@ -262,6 +262,8 @@ export class BrokerCore {
   #now;
   #requestHistory = new Map();
   #entryMisses = new Map();
+  /** Entries whose owner was told that the port in their address is not supported. */
+  #portNoticed = new Set();
   #runRateHistory = new Map();
   #maxRunsPerProfilePerMin;
   #maxUnlockFailures;
@@ -4592,8 +4594,19 @@ export class BrokerCore {
     list = list.filter((c) => c.title !== AUTO_ENTRY);
     if (list.length === 0) return miss('not found');
     if (host) {
+      const named = list;
       list = list.filter((c) => this.#hostFit(actionSpec, c, host));
-      if (list.length === 0) return miss('host does not fit the entry');
+      if (list.length === 0) {
+        const other = named.find((c) => portThatBlocks(c.url, host));
+        if (!other) return miss('host does not fit the entry');
+        const port = portThatBlocks(other.url, host);
+        // The owner hears why, once for each entry; the agent gets the common answer.
+        if (!this.#portNoticed.has(other.uuid)) {
+          this.#portNoticed.add(other.uuid);
+          this.emitNotice({ type: 'entry-port', ...entryPortNotice({ title: other.title, port }) });
+        }
+        return miss(`the address of the entry has port ${port}, and logins work only on 443`);
+      }
     }
     let usable = [];
     let lastReason = 'no usable field';

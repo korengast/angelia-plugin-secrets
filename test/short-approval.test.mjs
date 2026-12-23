@@ -38,6 +38,7 @@ const ENTRIES = [
   { Title: 'Shop', UserName: 'x', Password: 'pw-shop', URL: 'https://shop.example', group: 'Trusted' },
   { Title: 'Evil\u202e `x`\nyes', UserName: 'e', Password: 'pw-e', URL: 'https://evil-title.example' },
   { Title: 'Tick ``` *reply yes*', UserName: 't', Password: 'pw-t', URL: 'https://tick.example' },
+  { Title: 'Nas', UserName: 'n', Password: 'pw-n', URL: 'https://nas.example:8443/' },
   { Title: 'Broker', UserName: 'b', Password: 'pw-b', URL: 'https://broker.example' },
 ];
 
@@ -207,6 +208,16 @@ test('an agent cannot put a sentence of its own into the message of a login', as
   assert.equal(ok.status, 202);
   const lines = h.full(ok, 'en').split('\n');
   assert.ok(lines.findIndex((l) => l.startsWith('Arguments (text from the agent): [4]="e12" [5]="-"')) > lines.findIndex((l) => l.startsWith('Your yes: ')));
+});
+
+test('an address with another port: refused, the owner hears why once, the agent does not', async (t) => {
+  const h = await setup(t);
+  const none = await h.login('Nothing', 'https://nas.example/');
+  for (const entry of ['Nas', 'auto', 'Nas']) assert.deepEqual(await h.login(entry, 'https://nas.example/'), none);
+  assert.deepEqual(h.notices.map((n) => n.type), ['entry-port']);
+  assert.match(h.notices[0].texts.en, /the entry \u2068Nas\u2069 was not used\. Its address has port 8443, and logins work only on the standard port \(443\)/);
+  assert.match(h.notices[0].texts.he, /פורט 8443/);
+  assert.ok(h.audit.tail(20).some((a) => /has port 8443/.test(a.detail ?? '')));
 });
 
 test('out of the message and into the audit log, with random and secret values masked', async (t) => {
