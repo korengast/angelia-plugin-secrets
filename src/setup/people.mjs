@@ -26,6 +26,17 @@ export function secretsOffAt(chat, facts) {
   return facts.profiles.find((p) => p.name === chat.profile)?.secretsOff ? `the profile "${chat.profile}"` : null;
 }
 
+/** Do the commands of this profile's agent run in a sandbox? */
+export const isBoxed = (p) => (p.backend === 'claude-code' ? p.sandbox === true && p.mode === 'acceptEdits' : p.backend === 'codex' && p.sandbox !== false);
+
+/** On a Mac: the profiles whose agent can run a command outside a sandbox. A chat can give its profile another program. */
+export function openOnMac(facts) {
+  // Angelia puts agy in a sandbox on macOS. The one of pi lets a command ask another app to act for it, so it does not count.
+  const boxed = (p) => isBoxed(p) || (p.backend === 'agy' && p.sandbox !== false);
+  return facts.profiles.filter((p) => [p.backend, ...facts.routes.filter((r) => r.profile === p.name && r.backend).map((r) => r.backend)]
+    .some((backend) => !boxed({ ...p, backend }))).map((p) => p.name);
+}
+
 /**
  * The owner ids for the chosen chat. WhatsApp can name one person by a number or by a @lid id: when the table
  * has exactly one WhatsApp owner and one of the two is a @lid, both are this person. The ids are written without

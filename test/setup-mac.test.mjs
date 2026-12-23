@@ -51,7 +51,7 @@ async function mac(t, { table, tailscale = fakeTailscale(), on = () => null, loa
   return { home, ...a, ...rec, go, tailscale, sent, policy: join(a.state, 'secrets/policy.yaml') };
 }
 
-const answers = (m, { last = [['Go?', 'y'], ['Restart Angelia now?', 'y']], auto = '' } = {}) => [
+const answers = (m, { last = [['Go?', 'y'], ['Restart Angelia now?', 'y']], auto = 'y' } = {}) => [
   ['Send this address', 'y'], ['I wait until', opens(m.tailscale, PHONE)],
   ['Where are your passwords?', '1'], ['Master password: ', PASS], ['The same again', PASS],
   ['Open the vault by itself', auto], ...last,
@@ -90,7 +90,9 @@ test('Mac: a new vault, all in one run; the second run changes nothing', async (
   assert.equal(m.sent[0][1], 'whatsapp:15550100001@s.whatsapp.net');
 
   // What the owner is told: the price of the automatic unlock, and no chat id.
-  assert.match(r.asked.find((q) => q.includes('by itself')), /every program of your Mac user can read the password/);
+  const auto = r.asked.find((q) => q.includes('by itself'));
+  assert.match(auto, /every program of your Mac user can read the password[^]*includes the shell commands of your agents/);
+  assert.match(auto, /\[y\/N\] $/, 'the owner has to choose it');
   assert.ok(!/15550100001|120363/.test(r.text + r.asked.join()), 'an id in the output');
   // The password is in no argument and in no output.
   const hex = Buffer.from(PASS).toString('hex');
@@ -131,6 +133,20 @@ test('Mac: the plugin is on for the approval chat, and the last lines say how to
   else assert.match(r.text, /To say yes: send the line "\/secret approve \.\.\."[^]*needs an Angelia newer than 0\.4\.48/);
 });
 
+test('Mac: the plan says which agents can open the folder, and Enter does not store the password', async (t) => {
+  const boxed = 'sandbox: true\n    permission_mode: acceptEdits\n';
+  const table = TABLE.replace('  club:\n', `  boxed:\n    cwd: ~/.angelia/workspace/profiles/shop\n    ${boxed}  other:\n    cwd: ~/.angelia/workspace/profiles/shop\n    ${boxed}  club:\n`)
+    .replace('profile: assistant }', 'profile: assistant }\n  - { platform: telegram, chat: "-1000000000001", profile: other, backend: grok }');
+  const m = await mac(t, { table });
+  const r = await m.go(answers(m, { auto: '' }));
+  assert.equal(r.code, 0, r.text);
+  assert.ok(!/no agent can open/i.test(r.text));
+  assert.match(r.text, /An agent with a shell and no sandbox can: it could read it, and change the rules/);
+  assert.match(r.text, /agents can do that: assistant, other, club\./);
+  assert.equal(loadPolicy(m.policy, { enforceOwnership: false }).vault.keychain_service, undefined);
+  assert.ok(!existsSync(join(m.home, 'keychain.json')));
+});
+
 test('Mac: secrets turned off for the owner\'s chat: the setup says where and changes nothing', async (t) => {
   for (const [from, to, where] of [
     ['  assistant:   # the main one\n', '  assistant:   # the main one\n    plugins: { secrets: false }\n', 'the profile "assistant"'],
@@ -168,6 +184,7 @@ test('Mac: a newer copy of the plugin renews only the code, and --undo goes back
   assert.match(up.text, /renews: the plugin, the login script\./);
   const p = loadPolicy(m.policy, { enforceOwnership: false });
   assert.equal(p.approval_levels.default.text, 'window:8h');
+  assert.equal(p.vault.keychain_service, 'angelia-secrets', 'a vault that opens by itself still does');
   assert.equal(p.actions['chrome-login'].sha256, createHash('sha256').update(readFileSync(script)).digest('hex'));
   assert.ok(!readFileSync(script, 'utf8').endsWith('# old\n'));
 
@@ -293,7 +310,7 @@ test('Mac: an existing KeePass file is opened read-only, where it is, and never 
   const wrong = await m.go([...base, ['Master password of this vault', 'no'], ['Master password of this vault', 'no'], ['Master password of this vault', 'no']]);
   assert.match(wrong.said.at(-1), /the password does not open this vault/);
 
-  const r = await m.go([...base, ['Master password of this vault', PASS], ['by itself', ''], ['Go?', ''], ['Restart', '']]);
+  const r = await m.go([...base, ['Master password of this vault', PASS], ['by itself', 'y'], ['Go?', ''], ['Restart', '']]);
   assert.equal(r.code, 0, r.text);
   const p = loadPolicy(m.policy, { enforceOwnership: false });
   assert.equal(p.vault.read_only, true);

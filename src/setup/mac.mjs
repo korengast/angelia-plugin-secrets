@@ -17,6 +17,7 @@ import { BROKER_REFS, buildChromeLogin } from './chrome-login.mjs';
 import { Journal, sha256, undo } from './journal.mjs';
 import { oldVaultNote } from './old-vault.mjs';
 import { COMMAND_ITEMS, PACKAGE_ROOT, copyItems, itemsHash, payloadItems } from './payload.mjs';
+import { openOnMac } from './people.mjs';
 import { macPolicy } from './policies.mjs';
 import { findProgram, lastLine, versionAtLeast } from './run.mjs';
 import { editTable, loadAngelia, tableFacts } from './table-tool.mjs';
@@ -93,8 +94,9 @@ export async function setUpMac(o) {
   if (facts.secrets) return updateMac({ o, at, cli, facts, script, undoRun, now, status, stateDir, node });
   if (existsSync(at.policy)) throw new NotReady(`there is a policy at ${at.policy}, but the routing table has no secrets plugin. Move the file away, or put the plugin back`);
   ui.say('ok  this Mac has all that the setup needs');
+  const open = openOnMac(facts);
   if (o.check) {
-    for (const l of plan({ at, vault: 'a new vault, or your KeePass file', profiles: 'the ones you choose', autoOpen: true, drop: 'tailscale' })) ui.say(l);
+    for (const l of plan({ at, vault: 'a new vault, or your KeePass file', profiles: 'the ones you choose', autoOpen: false, drop: 'tailscale', open })) ui.say(l);
     ui.say('Nothing was changed (--check).');
     return;
   }
@@ -108,7 +110,7 @@ export async function setUpMac(o) {
   const profiles = await askProfiles(ui, facts, chat);
   const vault = await askVault({ ui, at, home, o, workspace: join(stateDir, 'workspace') });
   try {
-    const autoOpen = await ui.yes('Open the vault by itself after a restart? Then every program of your Mac user can read the password, and with it the whole vault. With "no", you type it on your phone after each restart.');
+    const autoOpen = await ui.yes('Open the vault by itself after a restart? Then every program of your Mac user can read the password, and with it the whole vault, without asking you. That includes the shell commands of your agents, also in a sandbox. With "no", you type it in a form after each restart.', false);
     const keychain = autoOpen ? { service: KEYCHAIN_SERVICE, account: `vault-${now().getTime().toString(36)}` } : null;
     const policy = macPolicy({
       owners: chat.owners, vaultPath: vault.path, readOnly: vault.kind === 'existing', keychain, script: at.script, scriptSha: sha256(script),
@@ -122,7 +124,7 @@ export async function setUpMac(o) {
     await checkTable({ angelia, table, changes, stateDir, config, policy });
 
     ui.say('');
-    for (const l of plan({ at, vault: vault.text, profiles: profiles.map((p) => p.name).join(', '), autoOpen, drop })) ui.say(l);
+    for (const l of plan({ at, vault: vault.text, profiles: profiles.map((p) => p.name).join(', '), autoOpen, drop, open })) ui.say(l);
     if (!await ui.yes('Go?')) throw new Stopped();
 
     // ---- 3. work ----
@@ -150,11 +152,12 @@ export async function setUpMac(o) {
   lastWords(ui, { existing: vault.kind === 'existing', facts });
 }
 
-function plan({ at, vault, profiles, autoOpen, drop }) {
+function plan({ at, vault, profiles, autoOpen, drop, open }) {
   return [
     'This is what the setup does:',
     `  1. Vault: ${vault}. ${autoOpen ? 'It opens by itself after a restart (the password goes into your Keychain).' : 'You open it after each restart.'}`,
-    `  2. Rules and backup copies in ${at.base}. No agent can open this folder.`,
+    `  2. Rules and backup copies in ${at.base}. The file tools of your agents cannot open this folder. An agent with a shell and no sandbox can: it could read it, and change the rules.`,
+    ...(open.length > 0 ? [`     Profiles here whose agents can do that: ${open.join(', ')}.`] : []),
     `  3. Installs the plugin in Angelia, and the command angelia-secrets for your agents.`,
     `  4. Profiles that may ask for logins: ${profiles}. You say yes to every login.`,
     `  5. The form for passwords: ${drop === 'tailscale' ? 'on your phone, over Tailscale' : 'only in a browser on this Mac'}.`,
@@ -238,9 +241,9 @@ export function keepassProblem(path, { uid, home, workspace }) {
   if ((st.mode & 0o077) !== 0) return `other users could read this file. Run: chmod 600 ${sh(path)}`;
   const dir = dirname(path);
   if (`${workspace}/`.startsWith(`${dir}/`) || `${dir}/`.startsWith(`${workspace}/`)) return 'the file is in Angelia\'s workspace, where agents work. Move it to a folder of its own, for example ~/Passwords';
-  // No agent can open the folder of the vault from now on, so nothing else may be in it.
+  // The file tools of the agents cannot open the folder of the vault from now on, so nothing else may be in it.
   const others = readdirSync(dir).filter((n) => n !== '.DS_Store' && n !== basename(path) && !n.startsWith(`${basename(path)}.`) && n !== `.${basename(path)}.lock`);
-  if (dir === home || others.length > 0) return `the setup closes the folder of the vault to all agents, and ${dir} holds other files too. Move the KeePass file to a folder of its own, for example ~/Passwords, then run the setup again`;
+  if (dir === home || others.length > 0) return `the setup closes the folder of the vault to the file tools of all agents, and ${dir} holds other files too. Move the KeePass file to a folder of its own, for example ~/Passwords, then run the setup again`;
   if ((lstatSync(dir).mode & 0o022) !== 0) return `other users could change the folder of this file. Run: chmod 700 ${sh(dir)}`;
   return null;
 }

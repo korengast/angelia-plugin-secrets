@@ -41,6 +41,7 @@ export function tableFacts(cfg, features = []) {
       chat: String(r.chat),
       thread: r.thread === undefined || r.thread === null ? null : String(r.thread),
       profile: r.profile,
+      backend: r.backend ?? null,
       secretsOff: off(r),
       owners: (r.owners ?? []).map(String),
       allow_from: (r.allow_from ?? []).map(String),

@@ -17,6 +17,7 @@ import { NotReady, askChat, askOldPassword, askProfiles, draggedPath, finishOldR
 import { Journal, sha256, undo, writeFileWhole } from './journal.mjs';
 import { oldVaultNote } from './old-vault.mjs';
 import { PACKAGE_ROOT, copyItems, itemsHash, payloadItems } from './payload.mjs';
+import { isBoxed } from './people.mjs';
 import { linuxPolicy } from './policies.mjs';
 import { lastLine, versionAtLeast } from './run.mjs';
 import { editTable } from './table-tool.mjs';
@@ -248,8 +249,6 @@ async function readFacts({ asUser, homeTable }) {
   }
 }
 
-const isBoxed = (p) => p.sandbox === true && p.mode === 'acceptEdits';
-
 /** @returns {Promise<string[]>} the profiles that get the sandbox */
 async function askSandbox(ui, facts, profiles) {
   const chosen = new Set(profiles.map((p) => p.name));
@@ -260,7 +259,7 @@ async function askSandbox(ui, facts, profiles) {
       throw new Stopped('without the sandbox there are no logins on this server');
     }
   }
-  const others = facts.profiles.filter((p) => !chosen.has(p.name) && !(p.backend === 'claude-code' ? isBoxed(p) : p.backend === 'codex' && p.sandbox !== false));
+  const others = facts.profiles.filter((p) => !chosen.has(p.name) && !isBoxed(p));
   const can = others.filter((p) => p.backend === 'claude-code').map((p) => p.name);
   const cannot = others.filter((p) => p.backend !== 'claude-code').map((p) => p.name);
   let more = [];
