@@ -379,9 +379,9 @@ async function plugin(t, { language, defaultLanguage, features = ['reply-handler
   };
   const h = { tab: LEUMI, n: 0, auditPath: join(dir, 'local', 'audit.jsonl') };
   const start = async () => {
-    Object.assign(h, { sent: [], lines: [], turns: [], tracked: new Map(), routes: {}, onReply: null });
+    Object.assign(h, { sent: [], lines: [], turns: [], tracked: new Map(), routes: {}, onReply: null, logs: [] });
     registerWithTestOverridesForTests({
-      features: ['private-paths', 'cli-call', ...features], stateDir: join(dir, 'state'), cfg, config, log: () => {},
+      features: ['private-paths', 'cli-call', ...features], stateDir: join(dir, 'state'), cfg, config, log: (l) => h.logs.push(l),
       onStart: (fn) => { h.start = () => fn({ send: async (key, x, o) => {
         const id = `m${++h.n}`;
         h.sent.push({ key, text: x, id, o });
@@ -592,15 +592,41 @@ test('language: the profile of the approval chat, else the default, else English
   }
 });
 
-test('an older core, or a group as approval chat: the message asks for the code and nothing is tracked', async (t) => {
-  for (const o of [{ ...HE, features: [] }, { ...HE, approvalChat: 'whatsapp:123@g.us' }]) {
-    const h = await plugin(t, o);
-    const { msg } = await h.ask({});
-    assert.doesNotMatch(msg.text, /החלק|להחליק/);
-    assert.match(plain(msg.text), /\/secret approve CODE \(לאישור\)\n\/secret deny CODE \(לסירוב\)/);
-    assert.deepEqual(msg.o, { source: null });
-  }
+test('an older core: the message asks for the code and nothing is tracked', async (t) => {
+  const h = await plugin(t, { ...HE, features: [] });
+  const { msg } = await h.ask({});
+  assert.doesNotMatch(msg.text, /החלק|להחליק/);
+  assert.match(plain(msg.text), /\/secret approve CODE \(לאישור\)\n\/secret deny CODE \(לסירוב\)/);
+  assert.deepEqual(msg.o, { source: null });
   for (const [k, want] of [['whatsapp:1@lid', true], ['whatsapp:1@g.us', false], ['telegram:5', true], ['telegram:-100:7', false], ['x:1', false]]) assert.equal(isPrivateChatKey(k), want, k);
+});
+
+test('a group or a stranger as approval chat: nothing is sent there, and the request fails with the reason', async (t) => {
+  for (const [approvalChat, why] of [['whatsapp:123@g.us', /must be an owner DM chat, not a group/], ['telegram:-100123', /not a group/], ['whatsapp:10000000002', /is not listed in authorized owners/]]) {
+    const h = await plugin(t, { approvalChat });
+    for (let n = 0; n < 2; n++) {
+      const r = await h.run({ waitMs: undefined });
+      assert.equal(r.http, 409, JSON.stringify(r));
+      assert.match(r.error, /the owner was not asked/);
+      assert.match(r.error, why);
+    }
+    assert.deepEqual(h.sent, [], approvalChat);
+    assert.equal(h.logs.filter((l) => /messages are not sent/.test(l)).length, 1, 'one line in the log');
+    assert.match(await h.command_('status'), /approval messages are not sent: approval_chat /);
+    assert.deepEqual(h.sent, []);
+  }
+});
+
+test('the other WhatsApp id of the owner as approval chat: a command from there proves it', async (t) => {
+  const lid = 'whatsapp:10000000077@lid';
+  const h = await plugin(t, { approvalChat: lid });
+  assert.equal((await h.run({ waitMs: undefined })).http, 409);
+  await h.command.run({ args: 'status', isOwner: true, key: lid, reply: async () => {}, inbound: { platform: 'whatsapp', chat: '10000000077@lid', sender: '10000000002@s.whatsapp.net', isGroup: false } });
+  assert.equal((await h.run({ waitMs: undefined })).http, 409, 'not by somebody else');
+  await h.command.run({ args: 'status', isOwner: true, key: lid, reply: async () => {}, inbound: { platform: 'whatsapp', chat: '10000000077@lid', sender: `${OWNER_ID}@s.whatsapp.net`, isGroup: false } });
+  h.tab = 'https://site.example/login';
+  assert.equal((await h.run({ args: ['Site', '7', 'site.example'], waitMs: undefined })).http, 202);
+  assert.equal(h.sent.at(-1).key, lid);
 });
 
 test('readAnswer: only a whole yes or no', () => {

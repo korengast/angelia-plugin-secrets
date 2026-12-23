@@ -270,7 +270,17 @@ export function findScopedSecretsConfigIssues(cfg) {
 }
 
 /**
- * Only for the warning below, never to authorize: is this chat of somebody in `owners`? WhatsApp writes a chat as
+ * Why no approval message may go to this chat, or null: it names entries, sites and codes, and only an owner can
+ * answer it. The end of a sentence that begins with "approval_chat". For check-config and for each send.
+ */
+export function approvalChatProblem(chat, owners) {
+  if (typeof chat !== 'string' || !/^(whatsapp|telegram):\S+$/.test(chat)) return 'is not set to a chat (whatsapp:... or telegram:...)';
+  if (chat.includes('@g.us') || chat.includes('@broadcast') || chat.startsWith('telegram:-')) return 'must be an owner DM chat, not a group or broadcast chat';
+  return isOwnersChat(owners, chat) ? null : 'is not listed in authorized owners';
+}
+
+/**
+ * Only to choose where messages go, never to authorize an answer: is this chat of somebody in `owners`? WhatsApp writes a chat as
  * 123@lid, and Angelia names its sender 123, so an owner written as 123 is right for that chat.
  */
 function isOwnersChat(owners, chat) {
@@ -462,10 +472,9 @@ export async function checkSecretsConfig(cfg, stateDir, pluginConfig = {}, opts 
   const approvalChat = pluginConfig.approval_chat ?? cfg?.defaults?.handoff;
   if (typeof approvalChat !== 'string' || !/^(whatsapp|telegram):\S+$/.test(approvalChat)) {
     issues.push('secrets plugin: set plugins.secrets.config.approval_chat or defaults.handoff so approval notices have a target chat');
-  } else if (approvalChat.endsWith('@g.us') || approvalChat.includes('@broadcast') || approvalChat.startsWith('telegram:-')) {
-    issues.push(`secrets plugin: approval_chat "${approvalChat}" must be an owner DM chat, not a group or broadcast chat`);
-  } else if (Array.isArray(owners) && owners.length > 0 && !isOwnersChat(owners, approvalChat)) {
-    issues.push(`secrets plugin: approval_chat "${approvalChat}" is not listed in authorized owners`);
+  } else {
+    const problem = approvalChatProblem(approvalChat, owners);
+    if (problem) issues.push(`secrets plugin: approval_chat "${approvalChat}" ${problem}, so approval messages are not sent`);
   }
 
   const originGroup = cfg?.turn_origin?.socket?.group;
