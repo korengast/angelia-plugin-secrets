@@ -1,8 +1,9 @@
 // The approval message, in English and Hebrew. The broker makes both, because it can run apart from the
 // daemon; the plugin picks the language of the approval chat. Text only: nothing here decides anything.
 //
-// Each language gives { body, swipe, code, subject }: the message is the body plus one of the two endings.
-// `swipe` is for a chat where a reply to this very message can answer; `code` works everywhere.
+// Each language gives { body, swipe, code, subject, time }: the message is the body plus one of the two endings.
+// `swipe` is for a chat where a reply to this very message can answer; `code` works everywhere. `time` is the
+// length in the endings: the plugin puts the time that is left in its place when it sends the message.
 
 import { knownMoneySite } from './entry-select.mjs';
 
@@ -22,6 +23,14 @@ function span(ms, he) {
   const min = Math.max(1, Math.round(ms / 60_000));
   if (min % 1440 === 0) return he ? heCount(min / 1440, 'יום אחד', 'יומיים', 'ימים') : enCount(min / 1440, 'day');
   if (min % 60 === 0) return he ? heCount(min / 60, 'שעה אחת', 'שעתיים', 'שעות') : enCount(min / 60, 'hour');
+  return he ? heCount(min, 'דקה אחת', 'שתי דקות', 'דקות') : enCount(min, 'minute');
+}
+
+/** The time that is left, in whole minutes, never more than there is (up to a few seconds for the way here). */
+export function timeLeft(ms, lang) {
+  const he = lang === 'he';
+  const min = Math.floor((ms + 5_000) / 60_000);
+  if (min < 1) return he ? 'פחות מדקה' : 'less than a minute';
   return he ? heCount(min, 'דקה אחת', 'שתי דקות', 'דקות') : enCount(min, 'minute');
 }
 
@@ -190,7 +199,7 @@ function render(lang, r) {
   if (r.required.includes('owner-turn') && !r.satisfied.includes('owner-turn')) lines.push(t.ownerTurn);
   // Below every line of ours, so the text of an agent cannot stand in for one of them.
   if (v.args?.length) lines.push(`${r.kind === 'action' ? t.agentArgs : t.args}: ${v.args.map((a) => `[${a.n}]=${iso(JSON.stringify(a.text))}`).join(' ')}`);
-  return { body: lines.join('\n'), ...end, subject: head };
+  return { body: lines.join('\n'), ...end, subject: head, time };
 }
 
 // Messages to the owner that are no request: { text, texts } for emitNotice. `text` is the English one.

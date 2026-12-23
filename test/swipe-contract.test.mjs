@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { renderApproval } from '../src/broker/approval-text.mjs';
 import { swipeProblem } from '../src/plugin/checks.mjs';
 import { registerWithTestOverridesForTests } from '../src/plugin/index.mjs';
+import { SwipeAnswers } from '../src/plugin/swipe-answers.mjs';
 import { makeTempDir } from './helpers/index.mjs';
 
 const OWNER_ID = '15550100001';
@@ -49,9 +50,9 @@ async function plugin(t, { features = ['reply-handler'], send = null, limits = {
     return o.trackReplies ? { ids: [`m${++h.n}`] } : undefined;
   } });
   t.after(async () => { await h.stop(); server.closeAllConnections(); server.close(); });
-  h.ask = async (code = 'AAAA-BBBB-CCCC-DDDD') => {
-    const texts = renderApproval({ kind: 'action', profile: 'ops', action: 'a', required: ['ask'], satisfied: [], code, choices: 0, ttlMs: 300_000, view: { type: 'login', host: 'site.example', entries: [], page: null } });
-    h.notices.push({ id: `n${Math.random()}`, text: `${texts.en.body}\n${texts.en.code}`, reply: { code, choices: 0, expiresAt: Date.now() + 300_000, texts } });
+  h.ask = async (code = 'AAAA-BBBB-CCCC-DDDD', { left = 300_000, required = ['ask'], choices = 0 } = {}) => {
+    const texts = renderApproval({ kind: 'action', profile: 'ops', action: 'a', required, satisfied: [], code, choices, verifyUrl: 'https://box.example/2fa/x', ttlMs: 300_000, view: { type: 'login', host: 'site.example', entries: [], page: null } });
+    h.notices.push({ id: `n${Math.random()}`, text: `${texts.en.body}\n${texts.en.code}`, reply: { code: required.includes('ask-2fa') ? null : code, choices, expiresAt: Date.now() + left, texts } });
     await h.flush();
     return `m${h.n}`;
   };
@@ -81,6 +82,40 @@ test('the reply counts by the message id: the chat key can be the other WhatsApp
   const b = await h.ask();
   for (const x of [{ isGroup: true }, { sender: '15550100002' }]) assert.match(await h.swipe(b, 'yes', x), /Only the owner can answer, in a private chat/);
   assert.equal(h.asked.length, 1);
+});
+
+test('the message gives the time that is left when it goes out; an ended request is not sent', async (t) => {
+  const h = await plugin(t);
+  const he = await plugin(t, { profile: { language: 'he' } });
+  const code = await plugin(t, { features: [] });
+  const last = async (x, o) => { await x.ask('AAAA-BBBB-CCCC-DDDD', o); return x.sent.at(-1).text; };
+  assert.match(await last(h, {}), /answer yes or no \(5 minutes\)/);
+  assert.match(await last(h, { left: 200_000 }), /answer yes or no \(3 minutes\)/);
+  assert.match(await last(h, { left: 80_000, choices: 3 }), /or no \(1 minute\)/);
+  assert.match(await last(h, { left: 30_000 }), /\(less than a minute\)/);
+  assert.match(await last(code, { left: 130_000 }), /\/secret deny \S+\n\(2 minutes\)$/);
+  assert.match(await last(h, { left: 130_000, required: ['ask-2fa'] }), /Approve with 2FA \(2 minutes\): https/);
+  assert.match(await last(he, { left: 130_000 }), /כן או לא \(שתי דקות\)/);
+  assert.match(await last(he, { left: 30_000, required: ['ask', 'ask-2fa'] }), /ב-2FA \(פחות מדקה\)/);
+  const n = h.sent.length;
+  await h.ask('AAAA-BBBB-CCCC-DDDD', { left: -1 });
+  assert.equal(h.sent.length, n);
+  assert.equal(h.notices.length, 0, 'and it does not wait at the broker');
+});
+
+test('as many messages as the core remembers: a late yes to an old one gets a line, never an agent turn', async () => {
+  let now = 0;
+  const s = new SwipeAnswers({ now: () => now });
+  const reply = { code: 'C', choices: 0, expiresAt: 300_000, texts: { en: { subject: 'x' } } };
+  const say = (id) => s.answer({ messageId: id, text: 'yes' }, { isOwner: true, decide: () => assert.fail('not asked') });
+  s.track(['first', 'first-b'], reply, 'en');
+  for (let i = 0; i < 499; i++) s.track([`m${i}`], reply, 'en');
+  now = 24 * 3_600_000;
+  s.track(['new'], reply, 'en');
+  assert.match(await say('first'), /^Too late: this request has ended/);
+  now = 48 * 3_600_000;
+  s.track(['newer'], reply, 'en');
+  assert.match(await say('first-b'), /^Too late/);
 });
 
 test('called three times at once and again: one request to the broker', async (t) => {

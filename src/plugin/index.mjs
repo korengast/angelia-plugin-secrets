@@ -302,6 +302,10 @@ function registerImpl(api, testOverrides) {
   /** `notice`: a text, or a broker notice; its `reply` part (an approval request) is for this daemon only. */
   async function sendNoticeToOwner(notice) {
     const item = typeof notice === 'string' ? { text: notice } : notice;
+    if (item.reply?.expiresAt && Date.now() >= item.reply.expiresAt) {
+      api.log?.('an approval request ended before its message could go out; it was not sent');
+      return true;
+    }
     const targetChat = pluginCfg.approval_chat ?? api.cfg?.defaults?.handoff;
     if (!runtimeRef || typeof targetChat !== 'string' || !targetChat) {
       api.log?.('dropped secrets notice: runtime sender or approval_chat is unavailable (refusing LLM notifyOwner fallback)');
