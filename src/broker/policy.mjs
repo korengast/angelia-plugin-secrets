@@ -1073,7 +1073,7 @@ export function parseAndValidatePolicy(rawText, opts = {}) {
 
 /**
  * Automatic unlock from a login-Keychain item (macOS Mode A). `keychain_readable_by_same_user: true`
- * is the owner's opt-in and names the price; without it the plugin refuses keychain_service (M7).
+ * is the owner's opt-in and names the price; without it the plugin refuses keychain_service.
  * @returns {{ keychain_service?: string, keychain_account?: string, keychain_readable_by_same_user?: boolean }}
  */
 function parseKeychainUnlock(v, keyfile) {

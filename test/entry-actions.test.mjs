@@ -346,7 +346,7 @@ test('vault.read_only: no write path touches the vault file or its folder', asyn
   }
 });
 
-test('chrome_login.py: host rules match vault_login and TOTP is RFC 6238', () => {
+test('chrome_login.py: the host rules, and TOTP is RFC 6238', () => {
   const py = `
 import importlib.util, json, sys
 spec = importlib.util.spec_from_file_location("cl", sys.argv[1])

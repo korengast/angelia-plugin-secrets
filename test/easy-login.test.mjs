@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as kdbxweb from '../vendor/kdbxweb.mjs';
@@ -606,6 +606,27 @@ test('setup: macOS and item checks, reserved titles, same-second backups, a writ
   const first = readdirSync(dir).filter((f) => f.startsWith('policy.yaml.before')).sort();
   assert.equal(first.length, 2);
   assert.equal(readFileSync(join(dir, first[0]), 'utf8'), before, 'the first backup is kept');
+});
+
+test('setup without --policy changes the policy that the plugin setup made', (t) => {
+  const home = makeTempDir(t);
+  const put = (name) => {
+    const dir = join(home, '.angelia', name);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const script = join(dir, 'chrome_login.py');
+    writeFileSync(script, '#!/usr/bin/python3 -I\nprint("old")\n', { mode: 0o700 });
+    writeFileSync(join(dir, 'policy.yaml'), actionPolicy(dir, script, sha256Hex(readFileSync(script)), { secrets: '' }), { mode: 0o600 });
+    return () => readFileSync(join(dir, 'policy.yaml'), 'utf8').includes('keychain_service');
+  };
+  const go = () => setupEasyLogin(['--keychain-service', 'svc', '--keychain-account', 'acc', '--keychain-readable-by-same-user'], { home });
+  assert.throws(go, /no policy at \S+\/\.angelia\/secrets\/policy\.yaml\. Name yours with --policy/);
+  const older = put('secrets-modeA');
+  const current = put('secrets');
+  go();
+  assert.deepEqual([older(), current()], [false, true]);
+  rmSync(join(home, '.angelia/secrets'), { recursive: true });
+  go();
+  assert.equal(older(), true, 'a policy at the older place still works');
 });
 
 test('chrome_login.py without the aliases ref (no host_arg) fits only exact hosts; setup names a second such action', (t) => {

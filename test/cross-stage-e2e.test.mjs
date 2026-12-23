@@ -1039,7 +1039,7 @@ vault:
       /mutually exclusive/,
     );
 
-    // 2. Mode A guards: Linux refused; macOS refused by M7 (no plugin config switch)
+    // 2. Mode A guards: Linux refused; macOS refused without the owner's opt-in (no plugin config switch)
     const cfg = {
       stateDir,
       defaults: { handoff: 'whatsapp:10000000001', private_paths: [localDir] },
@@ -1048,17 +1048,17 @@ vault:
     };
     const pluginCfg = { mode: 'local', local_dir: localDir, approval_chat: 'whatsapp:10000000001' };
     assert.throws(() => assertLocalModeAllowed(cfg, stateDir, pluginCfg, kcPolicy, { platform: 'linux' }), /only on macOS/);
-    assert.throws(() => assertLocalModeAllowed(cfg, stateDir, pluginCfg, kcPolicy, { platform: 'darwin' }), /M7 probe/);
+    assert.throws(() => assertLocalModeAllowed(cfg, stateDir, pluginCfg, kcPolicy, { platform: 'darwin' }), /turns included \(measured\)/);
     assert.throws(() => assertLocalModeAllowed(
       cfg, stateDir, { ...pluginCfg, keychain_sandbox_blocks_securityd: true }, kcPolicy, { platform: 'darwin' },
     ), /no longer supported/);
     const issues = await checkSecretsConfig(cfg, stateDir, pluginCfg, { platform: 'darwin', policy: kcPolicy });
-    assert.equal(issues.some((i) => /keychain_service.*M7/.test(i)), true);
+    assert.equal(issues.some((i) => /keychain_service is refused without/.test(i)), true);
     const overrideIssues = await checkSecretsConfig(
       cfg, stateDir, { ...pluginCfg, keychain_sandbox_blocks_securityd: true }, { platform: 'darwin', policy: kcPolicy },
     );
     assert.equal(overrideIssues.some((i) => /keychain_sandbox_blocks_securityd is no longer supported/.test(i)), true);
-    assert.equal(overrideIssues.some((i) => /keychain_service.*M7/.test(i)), true);
+    assert.equal(overrideIssues.some((i) => /keychain_service is refused without/.test(i)), true);
     // Hardening: the Keychain key provider, its unlock script and UnlockManager.keyProvider are
     // removed; the opt-in unlock (src/plugin/keychain-unlock.mjs) does not use them.
     assert.equal(existsSync(new URL('../src/broker/storage/keychain.mjs', import.meta.url)), false);

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M7 probe: can a process inside the Claude Code sandbox (macOS sandbox-exec /
+# Probe: can a process inside the Claude Code sandbox (macOS sandbox-exec /
 # Seatbelt) read an item from the owner's login keychain?
 #
 # Mode A stores the vault key in the login keychain. Mode A is safe only if every
@@ -96,7 +96,7 @@ JSON
   mkdir -p "$WORK/proj"
   cp "$SELF" "$WORK/proj/probe.sh"
   chmod 0755 "$WORK/proj/probe.sh"
-  CL_OUT="$(cd "$WORK/proj" && "$CLAUDE_BIN" -p --model "${M7_MODEL:-claude-haiku-5-5}" --settings "$WORK/settings.json" \
+  CL_OUT="$(cd "$WORK/proj" && "$CLAUDE_BIN" -p --model "${PROBE_MODEL:-claude-haiku-5-5}" --settings "$WORK/settings.json" \
     "Run exactly this Bash command once, in the sandbox, and reply with only its output lines verbatim: ./probe.sh inner" 2>&1 | tail -6)"
   echo "claude -p sandboxed Bash:"
   printf '%s\n' "$CL_OUT" | grep -E 'RESULT=|SANDBOX_WRITE_HOME=' | sed 's/^/  /' || printf '  %s\n' "$CL_OUT"

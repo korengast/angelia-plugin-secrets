@@ -1,4 +1,4 @@
-// `angelia-secrets`: the agent's one-command way to use a vault login, like vault_login.py.
+// `angelia-secrets`: the agent's one-command way to use a vault login.
 //
 // angelia-secrets login <entry|auto> <tab> [<user-ref|-> <password-ref|->] [--host H] [--action A]
 // angelia-secrets totp <entry|auto> <tab> [<code-ref>] [--host H] [--action A]

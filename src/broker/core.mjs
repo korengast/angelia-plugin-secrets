@@ -4606,7 +4606,7 @@ export class BrokerCore {
 
   /**
    * Entries that fit a site host, by title and user name only (never a value), for a profile that
-   * may run an entry action with a host argument. Same idea as vault_login.py match.
+   * may run an entry action with a host argument.
    */
   async #handleAgentMatch(body) {
     const profile = typeof body?.profile === 'string' ? body.profile : '';

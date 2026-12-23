@@ -7,6 +7,8 @@
 //
 //   node scripts/setup-easy-login.mjs --keychain-service <name> --keychain-account <name> \
 //     --keychain-readable-by-same-user [--alias "<entry title>=<domain>,<domain>"]... [--policy <path>]
+//
+// Without --policy: the policy that the setup (bin/angelia-secrets-setup.mjs) made.
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -23,6 +25,9 @@ import { parseYamlLite } from '../src/broker/yaml-lite.mjs';
 import { BROKER_REFS, buildChromeLogin } from '../src/setup/chrome-login.mjs';
 
 export { buildChromeLogin };
+
+/** Where the setup puts the policy, and where earlier versions of this script looked (used only when the first is not there). */
+const POLICY_PLACES = ['.angelia/secrets/policy.yaml', '.angelia/secrets-modeA/policy.yaml'];
 
 const sha256 = (b) => createHash('sha256').update(b).digest('hex');
 const isMap = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
@@ -44,12 +49,12 @@ function parseAlias(raw) {
 }
 
 /** Applies the setup. Returns the one result line. Throws before any change when something is unexpected. */
-export function setupEasyLogin(argv, { platform = process.platform, findItem = findKeychainItem, now = () => new Date() } = {}) {
+export function setupEasyLogin(argv, { platform = process.platform, findItem = findKeychainItem, now = () => new Date(), home = homedir() } = {}) {
   if (platform !== 'darwin') throw new Error('this setup is for macOS only');
   const { values } = parseArgs({
     args: argv,
     options: {
-      policy: { type: 'string', default: join(homedir(), '.angelia/secrets-modeA/policy.yaml') },
+      policy: { type: 'string' },
       'keychain-service': { type: 'string' },
       'keychain-account': { type: 'string' },
       'keychain-readable-by-same-user': { type: 'boolean', default: false },
@@ -58,7 +63,8 @@ export function setupEasyLogin(argv, { platform = process.platform, findItem = f
   });
   const aliases = values.alias.map(parseAlias);
 
-  const policyPath = values.policy;
+  const policyPath = values.policy ?? POLICY_PLACES.map((p) => join(home, p)).find((p) => existsSync(p));
+  if (!policyPath) throw new Error(`there is no policy at ${join(home, POLICY_PLACES[0])}. Name yours with --policy <path>: it is "policy_path" of the secrets plugin in the routing table`);
   loadPolicy(policyPath, { enforceOwnership: false });
   const before = readFileSafe(policyPath, { maxBytes: 256 * 1024 }).bytes;
   /** @type {any} */

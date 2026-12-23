@@ -30,7 +30,7 @@ This file is self-contained on purpose: it imports only the standard library, ru
 the pin sees a value. The tab URL is checked in AppleScript first; then the
 exact URL, https, host, port and top-frame checks run inside the page with primitive comparisons only
 (no method a page could override), in the same JavaScript call that sets the values, so a redirect between check and fill cannot move a
-value to another page. Refs are the `data-eo-ref` ids from an everyday-chrome snapshot
+value to another page. Refs are the ids that a browser tool put on the fields as `data-eo-ref`
 (`e<number>`); without refs the page script finds the fields itself. The password goes only
 into an <input type=password>. Output is one JSON line with fixed error codes, never a value.
 

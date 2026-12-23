@@ -154,7 +154,7 @@ export function collectLocalModePaths(stateDir, pluginConfig = {}, policy = null
 }
 
 const KEYCHAIN_REFUSED =
-  'policy.vault.keychain_service is refused without policy.vault.keychain_readable_by_same_user: true: any program of this macOS user, sandboxed agent turns included (M7 probe), can read that Keychain item';
+  'policy.vault.keychain_service is refused without policy.vault.keychain_readable_by_same_user: true: any program of this macOS user, sandboxed agent turns included (measured), can read that Keychain item';
 
 export function assertLocalModeAllowed(cfg, stateDir, pluginConfig = {}, policy = null, opts = {}) {
   const platform = opts.platform ?? process.platform;
