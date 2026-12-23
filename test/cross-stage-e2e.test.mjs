@@ -898,7 +898,7 @@ vault:
     );
     assert.throws(
       () => assertLocalModeAllowed(
-        { ...baseCfg, profiles: { ...baseCfg.profiles, master: { backend: 'claude-code', sandbox: false } } },
+        { ...baseCfg, profiles: { ...baseCfg.profiles, assistant: { backend: 'claude-code', sandbox: false } } },
         stateDir,
         { mode: 'local', policy_path: localPolicyPath },
         unattendedPolicy,

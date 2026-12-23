@@ -128,7 +128,7 @@ approval_levels:
   money: every                # bank, card and broker sites; entries tagged, or in a group named, like a money tag
   money_tags: [bank, money]   # case-insensitive; entry tags and group path parts
   actions: {chrome-totp: every}
-  entries: {"Bank Leumi": 2fa, "github.com/alice-b": none}
+  entries: {"Example Bank": 2fa, "github.com/alice-b": none}
   groups: {Banking: every}
 ```
 
@@ -138,9 +138,9 @@ approval_levels:
 ## The approval message
 
 ```
-🔐 master wants to log in to Leumi
-Entry: Leumi-Demo
-⚠️ New page: hb2.bankleumi.co.il/staticcontent/gate-keeper/he/
+🔐 assistant wants to log in to login.mybank.example
+Entry: Bank-Demo
+⚠️ New page: login.mybank.example/en/sign-in/
 Your yes: for one login only
 Swipe and answer yes or no (5 minutes)
 /secret approve ABCD-EFGH-IJKL-MNOP (instead of a swipe)
@@ -190,7 +190,7 @@ One command sets up everything below in the live policy. Run it from the clone t
 ```bash
 node scripts/setup-easy-login.mjs --keychain-service "<item service>" --keychain-account "<item account>" \
   --keychain-readable-by-same-user \
-  --alias "Leumi-Main=bankleumi.co.il,leumi.co.il" --alias "Max-Main=max.co.il"
+  --alias "Bank-Main=mybank.example,mybank-login.example" --alias "Card-Main=mycard.example"
 ```
 
 It changes `~/.angelia/secrets/policy.yaml`, where the [setup](docs/setup.md) puts the policy; name another one with `--policy <path>` (the `policy_path` of the plugin in the routing table). It backs up the policy (`policy.yaml.before-easy-login-<time>`), checks the result with the real policy parser, replaces the file atomically and prints one line. It also puts the current `chrome_login.py`, with the public suffix data inside, in place of the pinned one (with a backup), updates the pin and turns on the [exact page check](#the-exact-login-page). It checks that the Keychain item exists, without reading its password, and never opens the vault. A second run changes nothing. It refuses a policy it does not know: the vault must be `kdbx`, `sealed`, without sync, and every action on `chrome_login.py` must have `entry_arg` and `host_arg`. Comments of the policy file are not kept. Logins do not work between this command and the restart, because the running broker still has the old pin; they answer `the script changed, send /restart`.
@@ -220,11 +220,11 @@ vault:
 - When the list is missing or damaged, no entry fits a subdomain, only its exact hosts; `check-config` and the log say so. A `chrome_login.py` copied by hand has no list inside, so it does the same: let the setup command install it.
 - **Level `none` runs without asking only on the entry's own exact host** (URL host or `AngeliaHosts`). On a subdomain or an alias host it asks once per page host and then keeps that approval for 8 hours (`window:8h`), whatever the default level is.
 - `AngeliaHosts` (a field on the vault entry) lists more exact hosts, as before.
-- `host_aliases` in the policy gives one exact entry title more domains, with their subdomains. It applies to every entry with that title (two entries named `Leumi-Main` both get it); the approval message then lists both, with user name and site:
+- `host_aliases` in the policy gives one exact entry title more domains, with their subdomains. It applies to every entry with that title (two entries named `Bank-Main` both get it); the approval message then lists both, with user name and site:
 
 ```yaml
 host_aliases:
-  "Leumi-Main": [bankleumi.co.il, leumi.co.il]
+  "Bank-Main": [mybank.example, mybank-login.example]
 ```
 
   The action must name `"$ENTRY#AngeliaAliases?"` in its `secrets`, so its script can check the same domains. That needs `host_arg`; without this ref, `chrome_login.py` fills only on the entry's exact hosts. A public suffix (`co.kr`) is refused as an alias. The broker fills that value from the policy, never from the vault. `/secret policy` shows aliases but cannot change them.

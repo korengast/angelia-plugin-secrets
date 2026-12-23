@@ -32,7 +32,7 @@ const plain = (s) => s.replace(/[\u2066-\u2069\u200f]/g, '').replace(new RegExp(
 
 const ENTRIES = [
   { Title: 'Site', UserName: 's', Password: 'pw-site', URL: 'https://site.example' },
-  { Title: 'Leumi-Demo', UserName: 'l', Password: 'pw-leumi', URL: 'https://www.leumi.co.il' },
+  { Title: 'Bank-Demo', UserName: 'l', Password: 'pw-bank', URL: 'https://www.discountbank.co.il' },
   { Title: 'Twin', UserName: 'one', Password: 'pw-1', URL: 'https://twin.example' },
   { Title: 'Twin', UserName: 'two', Password: 'pw-2', URL: 'https://twin.example' },
   { Title: 'Shop', UserName: 'x', Password: 'pw-shop', URL: 'https://shop.example', group: 'Trusted' },
@@ -70,7 +70,7 @@ vault:
   unlock: sealed
   read_only: true
 ${keychain}host_aliases:
-  "Leumi-Demo": [bankleumi.co.il]
+  "Bank-Demo": [telebank.co.il]
 ${top}actions:
   chrome-login:
     script: ${script}
@@ -140,29 +140,29 @@ async function setup(t, opts = {}) {
   return h;
 }
 
-const LEUMI = 'https://hb2.bankleumi.co.il/staticcontent/gate-keeper/he/';
+const BANK = 'https://start.telebank.co.il/login/start/he/';
 
 test('the message in Hebrew and English: a bank, a new page, then the same page', async (t) => {
   const h = await setup(t);
-  const r = await h.asked('Leumi-Demo', LEUMI);
+  const r = await h.asked('Bank-Demo', BANK);
   assert.equal(h.full(r, 'he'), [
-    '🔐 ops מבקש להיכנס ללאומי',
-    'רשומה: Leumi-Demo',
-    '⚠️ עמוד חדש: `hb2.bankleumi.co.il/staticcontent/gate-keeper/he/`',
+    '🔐 ops מבקש להיכנס לבנק דיסקונט',
+    'רשומה: Bank-Demo',
+    '⚠️ עמוד חדש: `start.telebank.co.il/login/start/he/`',
     'האישור: לכניסה אחת בלבד',
     'החלק וענה כן או לא (5 דקות)',
     '/secret approve CODE (במקום להחליק)',
   ].join('\n'));
   assert.equal(h.full(r, 'en'), [
-    '🔐 ops wants to log in to Leumi',
-    'Entry: Leumi-Demo',
-    '⚠️ New page: `hb2.bankleumi.co.il/staticcontent/gate-keeper/he/`',
+    '🔐 ops wants to log in to Discount Bank',
+    'Entry: Bank-Demo',
+    '⚠️ New page: `start.telebank.co.il/login/start/he/`',
     'Your yes: for one login only',
     'Swipe and answer yes or no (5 minutes)',
     '/secret approve CODE (instead of a swipe)',
   ].join('\n'));
-  const again = await h.login('Leumi-Demo', LEUMI);
-  assert.equal(h.full(again, 'he').split('\n')[2], 'עמוד: `hb2.bankleumi.co.il/staticcontent/gate-keeper/he/`');
+  const again = await h.login('Bank-Demo', BANK);
+  assert.equal(h.full(again, 'he').split('\n')[2], 'עמוד: `start.telebank.co.il/login/start/he/`');
   assert.doesNotMatch(h.full(again, 'he'), /⚠️/);
   // The complete text, for a notice script, never speaks of a swipe.
   assert.equal(plain(h.notice(again).text).split('\n').slice(-3).join('|'), 'To approve: /secret approve CODE|To refuse: /secret deny CODE|(5 minutes)');
@@ -304,32 +304,32 @@ test('a bank without a tag asks on each login; a weaker level by name stays and 
   const h = await setup(t, { levels: 'approval_levels:\n  default: none\n', top: 'money_hosts: [broker.example]\n' });
   await h.asked('Site', 'https://site.example/login');
   assert.equal((await h.login('Site', 'https://site.example/login')).status, 200);
-  for (const [entry, url] of [['Leumi-Demo', LEUMI], ['Broker', 'https://broker.example/login']]) {
+  for (const [entry, url] of [['Bank-Demo', BANK], ['Broker', 'https://broker.example/login']]) {
     await h.asked(entry, url);
     const r = await h.login(entry, url);
     assert.equal(r.status, 202, `${entry} asks again on a page it knows`);
     assert.match(h.full(r, 'en'), /for one login only/);
   }
   const match = async (x, host) => { const { json } = await x.req('/match', { host }); return [json.entries.map((e) => e.title), json.notListed]; };
-  assert.deepEqual(await match(h, 'bankleumi.co.il'), [[], 1]);
+  assert.deepEqual(await match(h, 'telebank.co.il'), [[], 1]);
   assert.deepEqual(await match(h, 'site.example'), [['Site'], 0]);
 
-  const weak = await setup(t, { levels: 'approval_levels:\n  default: every\n  entries: {"Leumi-Demo": "window:8h"}\n' });
-  const r = await weak.asked('Leumi-Demo', LEUMI);
+  const weak = await setup(t, { levels: 'approval_levels:\n  default: every\n  entries: {"Bank-Demo": "window:8h"}\n' });
+  const r = await weak.asked('Bank-Demo', BANK);
   assert.match(weak.full(r, 'he'), /⚠️ עמוד חדש: \S+; בנק, כרטיס אשראי או ברוקר, והרמה שהגדרת היא window:8h\n/);
   assert.match(weak.full(r, 'en'), /; a bank, card or broker, and your level is window:8h\n/);
-  assert.equal((await weak.login('Leumi-Demo', LEUMI)).status, 200, 'the level of the owner holds');
-  assert.deepEqual(await match(weak, 'hb2.bankleumi.co.il'), [['Leumi-Demo'], 0]);
+  assert.equal((await weak.login('Bank-Demo', BANK)).status, 200, 'the level of the owner holds');
+  assert.deepEqual(await match(weak, 'start.telebank.co.il'), [['Bank-Demo'], 0]);
 });
 
 test('without approval_levels, a bank site asks once per run, and match hides it', async (t) => {
   // The policy itself refuses an entry action that never asks.
   assert.throws(() => parseAndValidatePolicy(policyText('/tmp/t15', '/bin/echo', { levels: '', approval: 'auto' })), /needs approval ask or ask-2fa/);
   const h = await setup(t, { levels: '' });
-  await h.asked('Leumi-Demo', LEUMI);
-  assert.equal((await h.login('Leumi-Demo', LEUMI)).status, 202);
+  await h.asked('Bank-Demo', BANK);
+  assert.equal((await h.login('Bank-Demo', BANK)).status, 202);
   const match = async (host) => { const { json } = await h.req('/match', { host }); return [json.entries.length, json.notListed]; };
-  assert.deepEqual(await match('bankleumi.co.il'), [0, 1]);
+  assert.deepEqual(await match('telebank.co.il'), [0, 1]);
   assert.deepEqual(await match('site.example'), [1, 0]);
 });
 
@@ -361,7 +361,7 @@ async function plugin(t, { language, defaultLanguage, features = ['reply-handler
     routes: [{ platform, chat, profile: 'home' }, { platform: 'whatsapp', chat: AGENT_CHAT.split(':')[1], profile: 'ops' }],
     plugins: { secrets: { enabled: true, config } },
   };
-  const h = { tab: LEUMI, n: 0, auditPath: join(dir, 'local', 'audit.jsonl') };
+  const h = { tab: BANK, n: 0, auditPath: join(dir, 'local', 'audit.jsonl') };
   const start = async () => {
     Object.assign(h, { sent: [], lines: [], turns: [], tracked: new Map(), routes: {}, onReply: null });
     registerWithTestOverridesForTests({
@@ -406,7 +406,7 @@ async function plugin(t, { language, defaultLanguage, features = ['reply-handler
   h.run = async (body = {}) => {
     let out;
     await h.routes['/plugins/secrets/run'].handler({
-      who: { kind: 'chat', key: AGENT_CHAT }, token: 'x', body: { action: 'chrome-login', args: ['Leumi-Demo', '7', new URL(h.tab).hostname], waitMs: 5000, ...body },
+      who: { kind: 'chat', key: AGENT_CHAT }, token: 'x', body: { action: 'chrome-login', args: ['Bank-Demo', '7', new URL(h.tab).hostname], waitMs: 5000, ...body },
       json: (j, status = 200) => { out = { ...j, http: status }; },
     });
     return out;
@@ -426,10 +426,10 @@ const HE = { language: 'he' };
 test('swipe yes and no, in both languages; once; the agent gets no code and no turn', async (t) => {
   const h = await plugin(t, HE);
   const a = await h.ask({});
-  assert.match(plain(a.msg.text), /^🔐 ops מבקש להיכנס ללאומי\n[^]*\nהחלק וענה כן או לא \(5 דקות\)\n\/secret approve CODE \(במקום להחליק\)$/);
+  assert.match(plain(a.msg.text), /^🔐 ops מבקש להיכנס לבנק דיסקונט\n[^]*\nהחלק וענה כן או לא \(5 דקות\)\n\/secret approve CODE \(במקום להחליק\)$/);
   assert.equal(a.msg.o.source, null);
   assert.doesNotMatch(JSON.stringify(a.r), CODE_RE, 'no agent route gives the code');
-  assert.equal(plain(await h.say('כן', { to: a.msg.id })), 'אושר: ops מבקש להיכנס ללאומי');
+  assert.equal(plain(await h.say('כן', { to: a.msg.id })), 'אושר: ops מבקש להיכנס לבנק דיסקונט');
   assert.equal((await h.run(a.body)).ok, true);
   assert.equal(await h.say('כן', { to: a.msg.id }), 'הבקשה הזו כבר נענתה. שום דבר לא השתנה.', 'valid once');
   assert.equal(await h.say('לא', { to: a.msg.id }), 'הבקשה הזו כבר נענתה. שום דבר לא השתנה.');
@@ -447,9 +447,9 @@ test('two open requests: each swipe answers its own', async (t) => {
   const b = await h.ask({ args: ['Site', '7', 'site.example'] }, 'https://site.example/login');
   assert.match(plain(await h.say('yes', { to: b.msg.id })), /^Approved: ops wants to log in to site\.example$/);
   assert.equal((await h.run(b.body)).ok, true);
-  h.tab = LEUMI;
+  h.tab = BANK;
   assert.equal((await h.run({ ...a.body, waitMs: 50 })).status, 'approval_pending', 'the first one is still open');
-  assert.match(plain(await h.say('no', { to: a.msg.id })), /^Refused: ops wants to log in to Leumi$/);
+  assert.match(plain(await h.say('no', { to: a.msg.id })), /^Refused: ops wants to log in to Discount Bank$/);
   assert.equal((await h.run(a.body)).status, 'denied');
 });
 

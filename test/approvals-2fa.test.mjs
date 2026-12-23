@@ -321,7 +321,7 @@ test('ask-2fa enforces verifyToken separation, persistent global lockout, Host/X
       const pending = engine.createPending({
         kind: 'action',
         action: 'bank-login',
-        profile: 'master',
+        profile: 'assistant',
         chatKey: 'whatsapp:10000000001',
         args: ['--prod'],
         scriptHash: 'cccc'.repeat(16),
@@ -389,7 +389,7 @@ test('ask-2fa enforces verifyToken separation, persistent global lockout, Host/X
       const done = engine.consumeApproval(pending.id, {
         action: 'bank-login',
         target: 'bank-login',
-        profile: 'master',
+        profile: 'assistant',
         argHash: pending.argHash,
         scriptHash: pending.scriptHash,
       });
@@ -399,7 +399,7 @@ test('ask-2fa enforces verifyToken separation, persistent global lockout, Host/X
       const pWeb = engine.createPending({
         kind: 'action',
         action: 'bank-login',
-        profile: 'master',
+        profile: 'assistant',
         chatKey: 'whatsapp:10000000001',
         args: ['--passkey'],
         scriptHash: 'cccc'.repeat(16),
@@ -550,7 +550,7 @@ test('ask-2fa enforces verifyToken separation, persistent global lockout, Host/X
         const pEnrolled = engine.createPending({
           kind: 'action',
           action: 'bank-login',
-          profile: 'master',
+          profile: 'assistant',
           chatKey: 'whatsapp:10000000001',
           args: ['--enrolled-passkey'],
           scriptHash: 'cccc'.repeat(16),
@@ -589,7 +589,7 @@ test('ask-2fa enforces verifyToken separation, persistent global lockout, Host/X
         const pPoison = engine.createPending({
           kind: 'action',
           action: 'bank-login',
-          profile: 'master',
+          profile: 'assistant',
           chatKey: 'whatsapp:10000000002',
           args: ['--poison'],
           scriptHash: 'dddd'.repeat(16),

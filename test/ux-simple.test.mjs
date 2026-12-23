@@ -108,7 +108,7 @@ const ENTRIES = [
   { Title: 'github.com', UserName: 'alice-a', Password: 'gh-pass-A', URL: 'https://github.com/login' },
   { Title: 'github.com', UserName: 'alice-b', Password: 'gh-pass-B', URL: 'https://github.com/login' },
   { Title: 'Netflix', UserName: 'n@example.test', Password: 'nf-pass', URL: 'https://www.netflix.com/login' },
-  { Title: 'Bank Leumi', UserName: 'leumi-user', Password: 'leumi-pass', URL: 'https://hb2.bankleumi.co.il', group: 'Banking' },
+  { Title: 'Example Bank', UserName: 'bank-user', Password: 'bank-pass', URL: 'https://login.mybank.example', group: 'Banking' },
   { Title: 'Hapoalim', UserName: 'poalim-user', Password: 'poalim-pass', URL: 'https://login.bankhapoalim.co.il', tags: ['money'] },
   { Title: 'Multi', UserName: 'm', Password: 'multi-pass', URL: 'https://a.example.com', AngeliaHosts: 'login.other.example' },
 ];
@@ -188,7 +188,7 @@ test('entry-select: hosts as chrome_login.py, levels and their order', () => {
   const lvl = (c) => resolveApprovalLevel(lv, 'chrome-login', c)?.text;
   assert.equal(lvl({ title: 'github.com', userName: 'alice-b', groupPath: 'Root', tags: [] }), '2fa', 'entry by title/username');
   assert.equal(lvl({ title: 'github.com', userName: 'alice-a', groupPath: 'Root', tags: [] }), 'none', 'action level');
-  assert.equal(lvl({ title: 'Bank Leumi', userName: 'u', groupPath: 'Root/Banking', tags: [] }), 'every', 'group');
+  assert.equal(lvl({ title: 'Example Bank', userName: 'u', groupPath: 'Root/Banking', tags: [] }), 'every', 'group');
   assert.equal(lvl({ title: 'Hapoalim', userName: 'u', groupPath: 'Root', tags: ['Money'] }), 'every', 'money tag beats an action none');
   assert.equal(resolveApprovalLevel(lv, 'echo-test', null), null, 'a plain action without a level keeps its own gates');
   assert.equal(resolveApprovalLevel(null, 'chrome-login', {}), null);
@@ -310,12 +310,12 @@ test('approval levels: window, none, money every, 2fa with duplicates refused', 
   const w2 = await run(['Multi', '2', 'login.other.example']);
   assert.equal(w2.status, 200, 'inside the window: no new approval');
   // money: group Banking and tag money ask every time.
-  const b1 = await run(['Bank Leumi', '1', 'hb2.bankleumi.co.il']);
+  const b1 = await run(['Example Bank', '1', 'login.mybank.example']);
   assert.equal(b1.status, 202);
-  const wb = run(['Bank Leumi', '1', 'hb2.bankleumi.co.il'], { approvalId: b1.json.approvalId, waitMs: 10_000 });
+  const wb = run(['Example Bank', '1', 'login.mybank.example'], { approvalId: b1.json.approvalId, waitMs: 10_000 });
   await approve(b1.json.approvalId);
   assert.equal((await wb).status, 200);
-  assert.equal((await run(['Bank Leumi', '2', 'hb2.bankleumi.co.il'])).status, 202, 'every: asks again');
+  assert.equal((await run(['Example Bank', '2', 'login.mybank.example'])).status, 202, 'every: asks again');
   assert.equal((await run(['Hapoalim', '2', 'login.bankhapoalim.co.il'])).status, 202, 'money tag');
   // A plain action with level none.
   const echo = await run(['x'], { action: 'echo-test' });
@@ -413,7 +413,7 @@ test('policy writer round-trips, and edits cannot add or change pins', () => {
 
 test('/secret policy command parsing', () => {
   assert.deepEqual(parsePolicyCommand(''), { edit: { op: 'show' } });
-  assert.deepEqual(parsePolicyCommand('set entry Bank Leumi every'), { edit: { op: 'set', kind: 'entry', name: 'Bank Leumi', level: 'every' } });
+  assert.deepEqual(parsePolicyCommand('set entry Example Bank every'), { edit: { op: 'set', kind: 'entry', name: 'Example Bank', level: 'every' } });
   assert.deepEqual(parsePolicyCommand('set entry "github.com/alice-a" 2fa'), { edit: { op: 'set', kind: 'entry', name: 'github.com/alice-a', level: '2fa' } });
   assert.deepEqual(parsePolicyCommand('set default window:8h'), { edit: { op: 'set', kind: 'default', level: 'window:8h' } });
   assert.deepEqual(parsePolicyCommand('grant ops chrome-login'), { edit: { op: 'grant', profile: 'ops', name: 'chrome-login' } });
@@ -484,12 +484,12 @@ test('levels: a new block starts at default every; own ask-2fa is a floor; unset
   assert.equal(noop.status, 200);
   assert.match(noop.json.changed, /nothing to change/);
   assert.equal(readFileSync(policyPath, 'utf8'), before, 'nothing written');
-  assert.equal((await edit({ op: 'set', kind: 'entry', name: 'Bank Leumi', level: '2fa' })).status, 200);
+  assert.equal((await edit({ op: 'set', kind: 'entry', name: 'Example Bank', level: '2fa' })).status, 200);
   // Other entries now ask every time (default every), not an 8h window.
   assert.equal((await run(['Netflix', '1', 'netflix.com'])).status, 202);
   assert.equal(loadPolicy(policyPath, OPTS).approval_levels.default.text, 'every');
   // Removing the last override removes the empty map; show prints the effective level.
-  assert.equal((await edit({ op: 'set', kind: 'entry', name: 'Bank Leumi', level: 'unset' })).status, 200);
+  assert.equal((await edit({ op: 'set', kind: 'entry', name: 'Example Bank', level: 'unset' })).status, 200);
   assert.equal(/entries/.test(readFileSync(policyPath, 'utf8')), false);
   const show = await edit({ op: 'show' });
   assert.match(show.json.summary, /Action chrome-login: own approval ask, effective every; money every/);
@@ -534,7 +534,7 @@ test('a policy file that differs from the loaded policy is not edited (staged ch
   const { broker, policyPath, run } = await setup(t);
   const staged = readFileSync(policyPath, 'utf8') + 'approval_levels:\n  default: none\n  money: none\n';
   writeFileSync(policyPath, staged, { mode: 0o600 });
-  const r = await broker.handleAgentRequest('POST', '/owner/policy', { ownerId: 'whatsapp:owner1', op: 'set', kind: 'entry', name: 'Bank Leumi', level: '2fa' });
+  const r = await broker.handleAgentRequest('POST', '/owner/policy', { ownerId: 'whatsapp:owner1', op: 'set', kind: 'entry', name: 'Example Bank', level: '2fa' });
   assert.equal(r.status, 400);
   assert.match(r.json.error, /differs from the loaded policy/);
   assert.equal(readFileSync(policyPath, 'utf8'), staged);

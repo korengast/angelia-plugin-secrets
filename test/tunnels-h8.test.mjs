@@ -959,7 +959,7 @@ profiles: {}
       cfg: {
         turn_origin: { owners: ['whatsapp:owner1'] },
         routes: [],
-        profiles: { master: { backend: 'claude-code', sandbox: false } },
+        profiles: { assistant: { backend: 'claude-code', sandbox: false } },
       },
       config: { mode: 'broker', agent_socket: join(dir, 'agent.sock'), approval_chat: 'whatsapp:owner1' },
       log: () => {},

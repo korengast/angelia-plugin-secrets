@@ -258,8 +258,8 @@ const FITS = [
   ['https://site.example', '', [], 'login.site.example.', 'subdomain'],
   ['https://site.example:8443/x', '', [], 'login.site.example', 'subdomain'],
   ['https://login.site.example', '', [], 'site.example', null],
-  ['https://leumi.co.il', '', [], 'evilleumi.co.il', null],
-  ['https://leumi.co.il', '', [], 'leumi.co.il.evil.example', null],
+  ['https://mybank.example', '', [], 'evilmybank.example', null],
+  ['https://mybank.example', '', [], 'mybank.example.evil.example', null],
   ['http://site.example', '', [], 'site.example', null],
   ['http://site.example', '', [], 'login.site.example', null],
   ['https://co.il', '', [], 'bank.co.il', null],
@@ -293,11 +293,11 @@ const FITS = [
   ['https://xn--4dbrk0ce.example', '', [], 'login.xn--4dbrk0ce.example', 'subdomain'],
   ['https://a.example', 'login.other.example', [], 'login.other.example', 'own'],
   ['https://a.example', 'login.other.example', [], 'x.login.other.example', null],
-  ['https://www.leumi.co.il', '', ['bankleumi.co.il', 'leumi.co.il'], 'hb2.bankleumi.co.il', 'alias-subdomain'],
-  ['https://www.leumi.co.il', '', ['bankleumi.co.il'], 'bankleumi.co.il', 'alias'],
-  ['https://www.leumi.co.il', '', ['bankleumi.co.il'], 'evilbankleumi.co.il', null],
-  ['https://www.leumi.co.il', '', [], 'hb2.bankleumi.co.il', null],
-  ['', '', ['max.co.il'], 'www.max.co.il', 'alias'],
+  ['https://www.mybank.example', '', ['mybank-login.example', 'mybank.example'], 'login.mybank-login.example', 'alias-subdomain'],
+  ['https://www.mybank.example', '', ['mybank-login.example'], 'mybank-login.example', 'alias'],
+  ['https://www.mybank.example', '', ['mybank-login.example'], 'evilmybank-login.example', null],
+  ['https://www.mybank.example', '', [], 'login.mybank-login.example', null],
+  ['', '', ['mycard.example'], 'www.mycard.example', 'alias'],
 ];
 
 test('host rules: one table for the broker and chrome_login.py', (t) => {
@@ -363,12 +363,12 @@ approval_levels:
 ${tail}`;
 
 const ALIASES = `host_aliases:
-  "Leumi-Main": [bankleumi.co.il, leumi.co.il]
+  "Bank-Main": [mybank-login.example, mybank.example]
 `;
 
 const SITE_ENTRIES = [
-  { Title: 'Leumi-Main', UserName: 'l', Password: 'pw-leumi', URL: 'https://www.leumi.co.il' },
-  { Title: 'Leumi-Other', UserName: 'o', Password: 'pw-other', URL: 'https://www.leumi.co.il' },
+  { Title: 'Bank-Main', UserName: 'l', Password: 'pw-bank', URL: 'https://www.mybank.example' },
+  { Title: 'Bank-Other', UserName: 'o', Password: 'pw-other', URL: 'https://www.mybank.example' },
   { Title: 'Site', UserName: 's', Password: 'pw-site', URL: 'https://site.example', AngeliaAliases: 'evil.example' },
   { Title: 'Site mail', UserName: 'm', Password: 'pw-mail', URL: 'https://mail.site.example' },
   { Title: 'Site two', UserName: 't', Password: 'pw-two', URL: 'https://www.site.example' },
@@ -399,26 +399,26 @@ async function setupBroker(t, { entries = SITE_ENTRIES, scriptBytes = PROBE, scr
 }
 
 test('broker: alias only for its title, real page host in the approval, a window per subdomain', async (t) => {
-  const { run, notice, approve } = await setupBroker(t, { tail: `  entries: {"Leumi-Main": "window:8h"}\n${ALIASES}` });
-  const args = ['Leumi-Main', '7', 'hb2.bankleumi.co.il'];
+  const { run, notice, approve } = await setupBroker(t, { tail: `  entries: {"Bank-Main": "window:8h"}\n${ALIASES}` });
+  const args = ['Bank-Main', '7', 'login.mybank-login.example'];
   const asked = await run(args);
   assert.equal(asked.status, 202, JSON.stringify(asked.json));
-  assert.match(notice(asked), /for Leumi\n/);
-  assert.match(notice(asked), /Site: \u2068`hb2\.bankleumi\.co\.il`\u2069/);
+  assert.match(notice(asked), /for \u2068login\.mybank-login\.example\u2069\n/);
+  assert.match(notice(asked), /Site: \u2068`login\.mybank-login\.example`\u2069/);
   await approve(asked);
   const done = await run(args, { approvalId: asked.json.approvalId, waitMs: 10_000 });
   assert.equal(done.status, 200, JSON.stringify(done.json));
   const out = JSON.parse(done.json.stdout);
-  assert.equal(out.aliases, sha256Hex('bankleumi.co.il,leumi.co.il').slice(0, 16));
-  assert.equal(out.pwLen, 'pw-leumi'.length);
+  assert.equal(out.aliases, sha256Hex('mybank-login.example,mybank.example').slice(0, 16));
+  assert.equal(out.pwLen, 'pw-bank'.length);
 
   // The window covers the approved page host, not its siblings.
   assert.equal((await run(args)).status, 200);
-  assert.equal((await run(['Leumi-Main', '7', 'hb3.bankleumi.co.il'])).status, 202);
-  assert.equal((await run(['Leumi-Main', '7', 'leumi.co.il'])).status, 202);
+  assert.equal((await run(['Bank-Main', '7', 'start.mybank-login.example'])).status, 202);
+  assert.equal((await run(['Bank-Main', '7', 'mybank.example'])).status, 202);
 
-  assert.equal((await run(['Leumi-Other', '7', 'hb2.bankleumi.co.il'])).status, 404, 'the alias is for one title');
-  assert.equal((await run(['Leumi-Main', '7', 'evilleumi.co.il'])).status, 404);
+  assert.equal((await run(['Bank-Other', '7', 'login.mybank-login.example'])).status, 404, 'the alias is for one title');
+  assert.equal((await run(['Bank-Main', '7', 'evilmybank.example'])).status, 404);
   assert.equal((await run(['Site', '7', 'evil.example'])).status, 404, 'a vault field cannot make an alias');
 });
 
@@ -435,8 +435,8 @@ test('broker: the exact host wins, two subdomain fits go to the choice, match so
 
 test('broker: an action that does not hand the aliases to its script does not use them', async (t) => {
   const { run } = await setupBroker(t, { secrets: '' });
-  assert.equal((await run(['Leumi-Main', '7', 'hb2.bankleumi.co.il'])).status, 404);
-  assert.equal((await run(['Leumi-Main', '7', 'hb2.leumi.co.il'])).status, 202);
+  assert.equal((await run(['Bank-Main', '7', 'login.mybank-login.example'])).status, 404);
+  assert.equal((await run(['Bank-Main', '7', 'login.mybank.example'])).status, 202);
 });
 
 test('errors say what to do; host_aliases are validated and closed to chat edits', async (t) => {
@@ -466,13 +466,13 @@ test('setup script: safe edit, idempotent, refuses unexpected shapes', (t) => {
     writeFileSync(policyPath, edit(actionPolicy(dir, script, sha256Hex(old), { secrets: '', vault: '  read_only: true\n  auto_relock_minutes: 60' })), { mode: 0o600 });
   };
   const args = ['--policy', policyPath, '--keychain-service', 'svc', '--keychain-account', 'acc', '--keychain-readable-by-same-user',
-    '--alias', 'Leumi-Main=bankleumi.co.il,leumi.co.il', '--alias', 'Max-Main=max.co.il'];
+    '--alias', 'Bank-Main=mybank-login.example,mybank.example', '--alias', 'Card-Main=mycard.example'];
   reset();
   const before = readFileSync(policyPath, 'utf8');
   assert.match(setupEasyLogin(args), /^OK: automatic unlock is on, 2 host alias\(es\) in the policy, each new login page asks first \(chrome-login\), auto_relock_minutes removed\. .*\/restart: send it now\.$/);
   const p = loadPolicy(policyPath, OPTS);
   assert.equal(p.vault.keychain_readable_by_same_user, true);
-  assert.deepEqual({ ...p.host_aliases }, { 'Leumi-Main': ['bankleumi.co.il', 'leumi.co.il'], 'Max-Main': ['max.co.il'] });
+  assert.deepEqual({ ...p.host_aliases }, { 'Bank-Main': ['mybank-login.example', 'mybank.example'], 'Card-Main': ['mycard.example'] });
   assert.equal(p.approval_levels.default.text, 'window:8h');
   assert.equal(p.actions['chrome-login'].secrets.includes('$ENTRY#AngeliaAliases?'), true);
   assert.equal(p.actions['chrome-login'].sha256, sha256Hex(readFileSync(script)));
@@ -521,10 +521,10 @@ test('public suffix data: checksum, wildcard and exception rules, fails closed',
 });
 
 test('level none: free on the own host only, else one ask per page host', async (t) => {
-  const { run, notice, approve } = await setupBroker(t, { tail: `  entries: {Site: none, "Leumi-Main": none, "Site two": none}\n${ALIASES}` });
+  const { run, notice, approve } = await setupBroker(t, { tail: `  entries: {Site: none, "Bank-Main": none, "Site two": none}\n${ALIASES}` });
   const free = await run(['Site', '7', 'site.example']);
   assert.equal(free.status, 200, JSON.stringify(free.json));
-  for (const args of [['Site', '7', 'login.site.example'], ['Leumi-Main', '7', 'bankleumi.co.il']]) {
+  for (const args of [['Site', '7', 'login.site.example'], ['Bank-Main', '7', 'mybank-login.example']]) {
     const asked = await run(args);
     assert.equal(asked.status, 202, args.join(' '));
     assert.match(notice(asked), /Your yes: for 8 hours, this entry on this host, without asking again/);
@@ -536,20 +536,20 @@ test('level none: free on the own host only, else one ask per page host', async 
   // auto: "Site mail" is level window by default; its own subdomain fits three entries.
   const auto = await run(['auto', '7', 'login.site.example']);
   assert.equal(auto.status, 202, 'two entries at none still ask');
-  assert.equal((await run(['auto', '7', 'hb2.bankleumi.co.il'])).status, 202, 'auto with one entry at none asks on an alias host');
+  assert.equal((await run(['auto', '7', 'login.mybank-login.example'])).status, 202, 'auto with one entry at none asks on an alias host');
 });
 
 test('one alias title on two entries: the approval shows the user and site of each', async (t) => {
   const { run, notice } = await setupBroker(t, {
     entries: [
-      { Title: 'Leumi-Main', UserName: 'user-a', Password: 'pw-a', URL: 'https://www.leumi.co.il' },
-      { Title: 'Leumi-Main', UserName: 'user-b', Password: 'pw-b', URL: 'https://bankleumi.co.il' },
+      { Title: 'Bank-Main', UserName: 'user-a', Password: 'pw-a', URL: 'https://www.mybank.example' },
+      { Title: 'Bank-Main', UserName: 'user-b', Password: 'pw-b', URL: 'https://mybank-login.example' },
     ],
   });
-  const text = notice(await run(['Leumi-Main', '7', 'hb2.bankleumi.co.il']));
+  const text = notice(await run(['Bank-Main', '7', 'login.mybank-login.example']));
   assert.match(text, /2 entries fit\. Which one\?/);
-  assert.match(text, /1\) .*user-a\S*, \S*leumi\.co\.il/);
-  assert.match(text, /2\) .*user-b\S*, \S*bankleumi\.co\.il/);
+  assert.match(text, /1\) .*user-a\S*, \S*mybank\.example/);
+  assert.match(text, /2\) .*user-b\S*, \S*mybank-login\.example/);
 });
 
 test('a script changed under the running broker says to restart', async (t) => {

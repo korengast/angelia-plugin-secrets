@@ -124,7 +124,7 @@ test('policy: entry_arg actions and vault.read_only are validated', () => {
     assert.deepEqual(parseEntryRef('$ENTRY'), { ref: '$ENTRY', fieldName: 'Password', optional: false });
     assert.deepEqual(parseEntryRef('$ENTRY#otp?'), { ref: '$ENTRY#otp?', fieldName: 'otp', optional: true });
     assert.equal(parseEntryRef('$ENTRYX'), null);
-    for (const t of ['Bank Leumi', 'Gmail (Alice)', 'בנק לאומי', 'a.b-c_d']) assert.equal(assertValidEntryTitle(t), t);
+    for (const t of ['Example Bank', 'Gmail (Alice)', 'בנק לדוגמה', 'a.b-c_d']) assert.equal(assertValidEntryTitle(t), t);
     for (const t of ['', ' lead', 'trail ', 'a#b', '$ENTRY', 'x\ny', 'bidi\u202Ex', 'zw\u200Bx', 'a'.repeat(129), 7]) {
       assert.throws(() => assertValidEntryTitle(t), /invalid/, JSON.stringify(t));
     }
@@ -137,7 +137,7 @@ test('entry-parametric action: any entry by title, ask per entry, values only on
   const dir = mkdtempSync(join(tmpdir(), 'secrets-t7r-'));
   try {
     await makeVault(join(dir, 'vault.kdbx'), 'vault-pass', [
-      { Title: 'Bank Leumi', UserName: 'user-one', Password: 'leumi-pass-XYZ', URL: 'https://hb2.bankleumi.co.il/login' },
+      { Title: 'Example Bank', UserName: 'user-one', Password: 'bank-pass-XYZ', URL: 'https://login.mybank.example/login' },
       { Title: 'Gmail', UserName: 'k@example.test', Password: 'gmail-pass-QQQ', URL: 'https://accounts.google.com', otp: 'otpauth://totp/G?secret=JBSWY3DPEHPK3PXP' },
       { Title: 'Twin', Password: 'p1', URL: 'https://a.example' },
       { Title: 'Twin', Password: 'p2', URL: 'https://b.example' },
@@ -202,12 +202,12 @@ process.stdin.on('end', () => {
       assert.equal((await run([])).status, 400);
       assert.equal(notices.filter((n) => n.type !== 'approval-required').length, 0);
 
-      const first = await run(['Bank Leumi', '17']);
+      const first = await run(['Example Bank', '17']);
       assert.equal(first.status, 202, JSON.stringify(first.json));
       assert.equal(first.json.status, 'approval_required');
       const notice = notices.find((n) => n.approvalId === first.json.approvalId);
       assert.match(notice.text, /\u2068chrome-login\u2069/);
-      assert.match(notice.text, /Entry: \u2068Bank Leumi\u2069/);
+      assert.match(notice.text, /Entry: \u2068Example Bank\u2069/);
       const code = /\/secret approve (\S+)/.exec(notice.text)[1];
 
       // The approval is bound to the entry: another entry cannot use it.
@@ -217,20 +217,20 @@ process.stdin.on('end', () => {
 
       const appr = await broker.handleAgentRequest('POST', '/owner/approve', { ownerId: 'whatsapp:owner1', code });
       assert.equal(appr.status, 200, JSON.stringify(appr.json));
-      const done = await run(['Bank Leumi', '17'], first.json.approvalId);
+      const done = await run(['Example Bank', '17'], first.json.approvalId);
       assert.equal(done.status, 200, JSON.stringify(done.json));
       assert.equal(done.json.exitCode, 0, done.json.stderr);
       const outLine = JSON.parse(done.json.stdout);
-      assert.deepEqual(outLine.args, ['Bank Leumi', '17']);
+      assert.deepEqual(outLine.args, ['Example Bank', '17']);
       assert.deepEqual(outLine.keys, ['$ENTRY#UserName?', '$ENTRY#Password', '$ENTRY#URL', '$ENTRY#otp?']);
-      assert.equal(outLine.h['$ENTRY#Password'], sha('leumi-pass-XYZ').slice(0, 16));
+      assert.equal(outLine.h['$ENTRY#Password'], sha('bank-pass-XYZ').slice(0, 16));
       assert.equal(outLine.h['$ENTRY#UserName?'], sha('user-one').slice(0, 16));
       assert.equal(outLine.h['$ENTRY#otp?'], '', 'missing optional field is empty');
       assert.equal(outLine.leak, '[REDACTED]', 'a printed value is scrubbed');
-      assert.equal(done.json.stdout.includes('leumi-pass-XYZ'), false);
+      assert.equal(done.json.stdout.includes('bank-pass-XYZ'), false);
 
       // The approval is single use.
-      const reused = await run(['Bank Leumi', '17'], first.json.approvalId);
+      const reused = await run(['Example Bank', '17'], first.json.approvalId);
       assert.equal(reused.status, 404);
       assert.ok(notices.some((n) => n.type === 'entry-miss-limit'), 'the 5th miss tells the owner');
 
@@ -264,7 +264,7 @@ process.stdin.on('end', () => {
         const fakeMiss = await tr(['Nope', '1'], 'zz');
         assert.equal(fakeHit.status, 404);
         assert.deepEqual(fakeHit.json, fakeMiss.json);
-        assert.equal((await tr(['Bank Leumi', '1'])).status, 404, 'no otp on this entry');
+        assert.equal((await tr(['Example Bank', '1'])).status, 404, 'no otp on this entry');
         assert.equal((await tr(['Gmail', '1'])).status, 202);
       } finally {
         await totpBroker.shutdown();
@@ -354,8 +354,8 @@ m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 import time
 time.time = lambda: 59
 r = {
-  "eh": [m.entry_host(u) for u in ["https://www.bankleumi.co.il/x", "http://site.example", "site.example/login", "https://co.il", "", "https://localhost"]],
-  "ok": [sorted(m.allowed_hosts(u, x)) for u, x in [("https://www.bankleumi.co.il/x", ""), ("https://bankleumi.co.il", "hb2.bankleumi.co.il, bad host,co.il"), ("https://xn--4dbrk0ce.example", ""), ("https://\u05d1\u05e0\u05e7.example", ""), ("http://a.example", "")]],
+  "eh": [m.entry_host(u) for u in ["https://www.mybank.example/x", "http://site.example", "site.example/login", "https://co.il", "", "https://localhost"]],
+  "ok": [sorted(m.allowed_hosts(u, x)) for u, x in [("https://www.mybank.example/x", ""), ("https://mybank.example", "login.mybank.example, bad host,co.il"), ("https://xn--4dbrk0ce.example", ""), ("https://\u05d1\u05e0\u05e7.example", ""), ("http://a.example", "")]],
   "totp": m.totp_now("otpauth://totp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8"),
   "bad": [m.totp_now("otpauth://totp/x?secret=!!"), m.totp_now("otpauth://totp/x?secret=GEZDGNBV&algorithm=MD5"), m.totp_now(""),
           m.totp_now("otpauth://hotp/x?secret=GEZDGNBVGY3TQOJQ&counter=1"), m.totp_now("otpauth://totp/x?secret=GEZDGNBVGY3TQOJQ&encoder=steam"),
@@ -366,8 +366,8 @@ r = {
 print(json.dumps(r))
 `;
   const out = JSON.parse(execFileSync('python3', ['-I', '-B', '-c', py, SCRIPT_PY], { encoding: 'utf8' }));
-  assert.deepEqual(out.eh, ['bankleumi.co.il', '', 'site.example', '', '', '']);
-  assert.deepEqual(out.ok, [['bankleumi.co.il'], ['bankleumi.co.il', 'hb2.bankleumi.co.il'], ['xn--4dbrk0ce.example'], [], []]);
+  assert.deepEqual(out.eh, ['mybank.example', '', 'site.example', '', '', '']);
+  assert.deepEqual(out.ok, [['mybank.example'], ['login.mybank.example', 'mybank.example'], ['xn--4dbrk0ce.example'], [], []]);
   assert.equal(out.totp, '94287082');
   assert.deepEqual(out.bad, [null, null, null, null, null, null]);
   assert.equal(out.kp, '94287082');

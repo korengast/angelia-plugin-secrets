@@ -104,7 +104,7 @@ process.stdout.write('Logged in cleanly\\n');
     // 1. Happy path claude-login via tmux stdin load-buffer + paste-buffer + send-keys Enter
     const oauthCode = 'pkce_auth_code_secret_xyz123';
     const feedRes = await feedClaudeLoginCode({
-      target: 'master:0.0',
+      target: 'main:0.0',
       code: oauthCode,
       tmuxBin: fakeTmux,
       tmuxSocket: '/tmp/angelia-tmux.sock',
@@ -114,24 +114,24 @@ process.stdout.write('Logged in cleanly\\n');
 
     const tmuxLines = readFileSync(tmuxLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     assert.equal(tmuxLines.length, 4);
-    assert.deepEqual(tmuxLines[0].args, ['-S', '/tmp/angelia-tmux.sock', 'list-panes', '-t', 'master:0.0', '-F', '#{pane_id}']);
+    assert.deepEqual(tmuxLines[0].args, ['-S', '/tmp/angelia-tmux.sock', 'list-panes', '-t', 'main:0.0', '-F', '#{pane_id}']);
     assert.equal(tmuxLines[1].args[2], 'load-buffer');
     assert.equal(tmuxLines[1].stdinData, oauthCode);
     assert.equal(tmuxLines[2].args[2], 'paste-buffer');
     assert.ok(tmuxLines[2].args.includes('-p'));
-    assert.deepEqual(tmuxLines[3].args, ['-S', '/tmp/angelia-tmux.sock', 'send-keys', '-t', 'master:0.0', 'Enter']);
+    assert.deepEqual(tmuxLines[3].args, ['-S', '/tmp/angelia-tmux.sock', 'send-keys', '-t', 'main:0.0', 'Enter']);
     assert.equal(tmuxLines.map((x) => x.args.join(' ')).join('\n').includes(oauthCode), false, 'code must never enter argv');
 
     // Rejects terminal injection control chars & invalid targets
-    await assert.rejects(() => feedClaudeLoginCode({ target: 'master:0.0', code: 'abc\ndef', tmuxBin: fakeTmux }), /single line/);
-    await assert.rejects(() => feedClaudeLoginCode({ target: 'master:0.0', code: 'abc\x1b[31m', tmuxBin: fakeTmux }), /control characters/);
+    await assert.rejects(() => feedClaudeLoginCode({ target: 'main:0.0', code: 'abc\ndef', tmuxBin: fakeTmux }), /single line/);
+    await assert.rejects(() => feedClaudeLoginCode({ target: 'main:0.0', code: 'abc\x1b[31m', tmuxBin: fakeTmux }), /control characters/);
     await assert.rejects(() => feedClaudeLoginCode({ target: '-bad-target', code: 'abc', tmuxBin: fakeTmux }), /invalid tmux target/);
 
     // Failure cleanup deletes buffer and scrubs leaked code from stderr
     writeFileSync(tmuxLog, '');
     writeFileSync(tmuxFailMode, 'paste-fail');
     await assert.rejects(
-      () => feedClaudeLoginCode({ target: 'master:0.0', code: 'secret-oauth-code-9988', tmuxBin: fakeTmux }),
+      () => feedClaudeLoginCode({ target: 'main:0.0', code: 'secret-oauth-code-9988', tmuxBin: fakeTmux }),
       (err) => !err.message.includes('secret-oauth-code-9988') && err.message.includes('[REDACTED]'),
     );
     const failLines = readFileSync(tmuxLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
@@ -139,7 +139,7 @@ process.stdout.write('Logged in cleanly\\n');
 
     // Missing pane rejected cleanly
     writeFileSync(tmuxFailMode, 'no-pane');
-    await assert.rejects(() => feedClaudeLoginCode({ target: 'master:0.0', code: oauthCode, tmuxBin: fakeTmux }), /find session/);
+    await assert.rejects(() => feedClaudeLoginCode({ target: 'main:0.0', code: oauthCode, tmuxBin: fakeTmux }), /find session/);
 
     // 2. gh-login strips GH_TOKEN/GITHUB_TOKEN, sends token strictly via stdin
     const ghToken = 'ghp_UnitTestToken1234567890';
@@ -252,7 +252,7 @@ profiles: {}
       defaults: { handoff: 'whatsapp:owner1' },
       turn_origin: { owners: ['whatsapp:owner1'] },
       routes: [],
-      profiles: { master: { backend: 'claude-code', sandbox: false } },
+      profiles: { assistant: { backend: 'claude-code', sandbox: false } },
     };
     const pluginCfg = {
       mode: 'broker',
@@ -390,7 +390,7 @@ profiles: {}
     const adminLoginDenied = await broker.handleAdminRequest('POST', '/admin/drop/create', {
       kind: 'once',
       transport: 'localhost',
-      consumer: { kind: 'claude-login', target: 'master:0.0' },
+      consumer: { kind: 'claude-login', target: 'main:0.0' },
     });
     assert.equal(adminLoginDenied.status, 403);
 
@@ -408,7 +408,7 @@ profiles: {}
       ownerId: 'whatsapp:owner1',
       kind: 'once',
       transport: 'localhost',
-      consumer: { kind: 'claude-login', target: 'master:0.0' },
+      consumer: { kind: 'claude-login', target: 'main:0.0' },
     });
     assert.equal(daemonLogin.status, 200);
     const setDrop = await broker.handleAgentRequest('POST', '/owner/drop/create', {
