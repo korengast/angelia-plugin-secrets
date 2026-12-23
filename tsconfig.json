@@ -1,0 +1,31 @@
+{
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "strict": false,
+    "noEmit": true,
+    "target": "es2024",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "lib": [
+      "es2024"
+    ],
+    "types": [
+      "node"
+    ],
+    "skipLibCheck": true,
+    "paths": {}
+  },
+  "include": [
+    "types/**/*.d.ts",
+    "index.mjs",
+    "src/**/*.mjs",
+    "bin/**/*.mjs",
+    "scripts/**/*.mjs"
+  ],
+  "exclude": [
+    "vendor",
+    "node_modules",
+    "test"
+  ]
+}

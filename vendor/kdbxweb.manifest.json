@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "dependencies": {
+    "kdbxweb": "2.1.1",
+    "@xmldom/xmldom": "0.9.12",
+    "fflate": "0.8.4",
+    "esbuild": "0.28.2"
+  },
+  "bundler": {
+    "entry": "kdbxweb/lib/index.ts",
+    "flags": [
+      "--bundle",
+      "--format=esm",
+      "--platform=node",
+      "--target=node24",
+      "--external:crypto",
+      "--external:node:*",
+      "--legal-comments=inline",
+      "--alias:@xmldom/xmldom=./xmldom-compat.mjs"
+    ]
+  },
+  "files": {
+    "vendor/kdbxweb.mjs": "d4410093f8fe9fe07b0a8d92e3335c661974b8dd415a800010c70f5663f9a095",
+    "vendor/xmldom-compat.mjs": "fb0b7a01a432e57ebbf7a127d1129fd527350f024de0b7365361c5a26c81c313",
+    "vendor/kdbxweb.LICENSE": "944c3bd89c1af803fc07442b607c96898382201e2666aac7adcd435834057fce"
+  }
+}

@@ -1,0 +1,196 @@
+// The approval message, in English and Hebrew. The broker makes both, because it can run apart from the
+// daemon; the plugin picks the language of the approval chat. Text only: nothing here decides anything.
+//
+// Each language gives { body, swipe, code, subject }: the message is the body plus one of the two endings.
+// `swipe` is for a chat where a reply to this very message can answer; `code` works everywhere.
+
+import { knownMoneySite } from './entry-select.mjs';
+
+export const LANGS = Object.freeze(['en', 'he']);
+
+// Text of others between isolates, so a right-to-left text cannot reorder what is next to it.
+const iso = (s) => `⁨${s}⁩`;
+// A code span, so a chat shows * _ ~ as they are; a ` inside would close it.
+const code = (s) => iso(`\`${String(s).replaceAll('`', '%60')}\``);
+// The start of a line that must read from right to left also when its first word is Latin.
+const RTL = '‏';
+
+const heCount = (n, one, two, many) => (n === 1 ? one : n === 2 ? two : `${n} ${many}`);
+const enCount = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
+
+function span(ms, he) {
+  const min = Math.max(1, Math.round(ms / 60_000));
+  if (min % 1440 === 0) return he ? heCount(min / 1440, 'יום אחד', 'יומיים', 'ימים') : enCount(min / 1440, 'day');
+  if (min % 60 === 0) return he ? heCount(min / 60, 'שעה אחת', 'שעתיים', 'שעות') : enCount(min / 60, 'hour');
+  return he ? heCount(min, 'דקה אחת', 'שתי דקות', 'דקות') : enCount(min, 'minute');
+}
+
+const EN = {
+  site: (host) => knownMoneySite(host)?.en ?? iso(host),
+  login: (p, site) => `${p} wants to log in to ${site}`,
+  otp: (p, site) => `${p} wants to fill in the login code at ${site}`,
+  entryRun: (p, a, site) => `${p} wants to run ${a} with a vault entry${site ? ` for ${site}` : ''}`,
+  run: (p, a) => `${p} wants to run ${a}`,
+  onceDrop: (a, from) => `Request to run ${a} once with a secret that you type in (from ${from})`,
+  delete: (x, from) => `Request to delete the secret ${x} (from ${from})`,
+  'set-overwrite': (x, from) => `Request to replace the secret ${x} (from ${from})`,
+  'set-create': (x, from) => `Request to make a new secret ${x} (from ${from})`,
+  someEntry: 'a vault entry',
+  args: 'Arguments',
+  entry: 'Entry',
+  pick: (n) => `${n} entries fit. Which one?`,
+  inGroup: (g) => ` in ${g}`,
+  page: 'Page',
+  newPage: 'New page',
+  siteLine: 'Site',
+  hidden: (n) => `${enCount(n, 'parameter')} not shown`,
+  part: (x) => `part after #: ${x}`,
+  toHost: (hosts, more) => `sends to another host: ${hosts}${more ? ` and ${more} more` : ''}`,
+  toUnread: 'holds another address that cannot be read',
+  unchecked: 'the old login script does not check the page. Run scripts/setup-easy-login.mjs, then /restart',
+  unknown: 'the login script cannot be read or does not match its pin',
+  weak: (level) => `a bank, card or broker, and your level is ${level}`,
+  scope: {
+    once: (login) => `Your yes: for one ${login ? 'login' : 'run'} only`,
+    window: (t, o) => `Your yes: for ${t}, ${o.command ? 'the same command' : 'this entry'}${o.host ? ' on this host' : ''}${o.pages ? ', on pages you approved' : ''}, without asking again`,
+    free: 'Your yes: from now on I do not ask again on this page',
+    browser: (t) => `, in a browser on the server that stays signed in for up to ${t}`,
+  },
+  swipe: (t) => `Swipe and answer yes or no (${t})`,
+  swipePick: (t) => `Swipe and answer yes and the number, like "yes 2", or no (${t})`,
+  backup: (cmd) => `${cmd} (instead of a swipe)`,
+  byCode: (cmd, denyCmd, t) => `To approve: ${cmd}\nTo refuse: ${denyCmd}\n(${t})`,
+  twoFactor: (url, t) => `Approve with 2FA (${t}): ${url}`,
+  codeFirst: (cmd) => `First: ${cmd}`,
+  formOpens: 'After the 2FA, the form for the secret opens on that page.',
+  ownerTurn: 'It also needs a running turn of yours.',
+};
+
+const HE = {
+  site: (host) => { const s = knownMoneySite(host); return s?.he ?? s?.en ?? iso(host); },
+  // The letter in front of a word joins a Hebrew word, and takes a dash before a Latin one.
+  to: (x) => (/^[א-ת]/.test(x) ? `ל${x}` : `ל-${x}`),
+  login: (p, site) => `${p} מבקש להיכנס ${HE.to(site)}`,
+  otp: (p, site) => `${p} מבקש למלא את קוד הכניסה ${HE.to(site)}`,
+  entryRun: (p, a, site) => `${p} מבקש להריץ את ${a} עם רשומה מהכספת${site ? `, ${HE.to(site)}` : ''}`,
+  run: (p, a) => `${p} מבקש להריץ את ${a}`,
+  onceDrop: (a, from) => `בקשה להריץ את ${a} פעם אחת עם סוד שתקליד (מאת ${from})`,
+  delete: (x, from) => `בקשה למחוק את הסוד ${x} (מאת ${from})`,
+  'set-overwrite': (x, from) => `בקשה להחליף את הסוד ${x} (מאת ${from})`,
+  'set-create': (x, from) => `בקשה ליצור סוד חדש ${x} (מאת ${from})`,
+  someEntry: 'רשומה מהכספת',
+  args: 'ארגומנטים',
+  entry: 'רשומה',
+  pick: (n) => `${n} רשומות מתאימות. איזו מהן?`,
+  inGroup: (g) => ` בקבוצה ${g}`,
+  page: 'עמוד',
+  newPage: 'עמוד חדש',
+  siteLine: 'אתר',
+  hidden: (n) => (n === 1 ? 'פרמטר אחד לא מוצג' : `${n} פרמטרים לא מוצגים`),
+  part: (x) => `חלק אחרי #: ${x}`,
+  toHost: (hosts, more) => `שולח לאתר אחר: ${hosts}${more ? ` ועוד ${more}` : ''}`,
+  toUnread: 'יש בו כתובת נוספת שאי אפשר לקרוא',
+  unchecked: `סקריפט הכניסה הישן לא בודק את העמוד. הרץ ${iso('scripts/setup-easy-login.mjs')} ואז ${iso('/restart')}`,
+  unknown: 'אי אפשר לקרוא את סקריפט הכניסה, או שהוא לא תואם למה שאושר',
+  weak: (level) => `בנק, כרטיס אשראי או ברוקר, והרמה שהגדרת היא ${iso(level)}`,
+  scope: {
+    once: (login) => `האישור: ${login ? 'לכניסה' : 'להרצה'} אחת בלבד`,
+    window: (t, o) => `האישור: למשך ${t}, ${o.command ? 'לאותה פקודה' : 'לרשומה הזו'}${o.host ? ' באתר הזה' : ''}${o.pages ? ', בעמודים שאישרת' : ''}, בלי לשאול שוב`,
+    free: 'האישור: מעכשיו לא אשאל שוב בעמוד הזה',
+    browser: (t) => `, בדפדפן בשרת שנשאר מחובר עד ${t}`,
+  },
+  swipe: (t) => `החלק וענה כן או לא (${t})`,
+  swipePick: (t) => `החלק וענה כן והמספר, למשל "כן 2", או לא (${t})`,
+  // The command comes first: the line then reads from left to right, as it must be typed.
+  backup: (cmd) => `${cmd} (במקום להחליק)`,
+  byCode: (cmd, denyCmd, t) => `${cmd} (לאישור)\n${denyCmd} (לסירוב)\n(${t})`,
+  twoFactor: (url, t) => `לאישור ב-2FA (${t}):\n${url}`,
+  codeFirst: (cmd) => `קודם:\n${cmd}`,
+  formOpens: 'אחרי ה-2FA נפתח באותו עמוד הטופס להקלדת הסוד.',
+  ownerTurn: 'דרוש גם תור פעיל שלך.',
+};
+
+const T = { en: EN, he: HE };
+
+function headline(t, r) {
+  const v = r.view ?? {};
+  const from = iso(r.chatKey || '?');
+  if (r.kind === 'once-drop') return t.onceDrop(iso(r.action), from);
+  if (r.kind !== 'action') return t[r.kind](iso(r.target), from);
+  const who = iso(r.profile);
+  const site = v.host ? t.site(v.host) : null;
+  if (v.type === 'login' || v.type === 'otp') return t[v.type](who, site ?? t.someEntry);
+  return v.type === 'entry' ? t.entryRun(who, iso(r.action), site) : t.run(who, iso(r.action));
+}
+
+/** The page line, and what goes into the one warning line. */
+function pageParts(t, page) {
+  const warn = [];
+  let line = null;
+  const hidden = page.hidden > 0 ? t.hidden(page.hidden) : '';
+  if (page.isNew) {
+    warn.push(`${t.newPage}: ${code(page.address)}`);
+  } else {
+    // The owner approved this exact address before.
+    line = `${t.page}: ${code(page.address + (page.fragment ? `#${page.fragment}` : ''))}${hidden ? ` (${hidden})` : ''}`;
+  }
+  if (page.hosts.length > 0) warn.push(t.toHost(page.hosts.map(code).join(', '), page.moreHosts));
+  if (page.unread) warn.push(t.toUnread);
+  if (page.isNew && hidden) warn.push(hidden);
+  if (page.isNew && page.fragment) warn.push(t.part(code(page.fragment)));
+  return { line, warn };
+}
+
+function scopeLine(t, he, v) {
+  const s = v.scope ?? { type: 'once' };
+  const login = v.type === 'login' || v.type === 'otp';
+  const first = s.type === 'window' ? t.scope.window(span(s.ms, he), s) : s.type === 'free' ? t.scope.free : t.scope.once(login);
+  return s.browserMs ? `${first}${t.scope.browser(span(s.browserMs, he))}` : first;
+}
+
+function render(lang, r) {
+  const t = T[lang];
+  const he = lang === 'he';
+  const v = r.view ?? {};
+  const head = headline(t, r);
+  const lines = [`${he ? RTL : ''}🔐 ${head}`];
+  if (v.args?.length) lines.push(`${t.args}: ${v.args.map((a) => `[${a.n}]=${iso(JSON.stringify(a.text))}`).join(' ')}`);
+  const entries = v.entries ?? [];
+  const entryText = (e) => `${iso(e.title)}${e.user ? ` (${iso(e.user)})` : ''}${e.site ? `, ${iso(e.site)}` : ''}${e.group ? t.inGroup(iso(e.group)) : ''}`;
+  if (entries.length === 1) lines.push(`${t.entry}: ${entryText(entries[0])}`);
+  if (entries.length > 1) lines.push(t.pick(entries.length), ...entries.map((e, i) => `${he ? RTL : ''}${i + 1}) ${entryText(e)}`));
+  const warn = [];
+  if (v.page) {
+    const p = pageParts(t, v.page);
+    if (p.line) lines.push(p.line);
+    warn.push(...p.warn);
+  } else if (v.host) {
+    lines.push(`${t.siteLine}: ${code(v.host)}`);
+  }
+  if (v.check === 'unchecked' || v.check === 'unknown') warn.push(t[v.check]);
+  if (v.weakLevel) warn.push(t.weak(v.weakLevel));
+  if (warn.length > 0) lines.push(`⚠️ ${warn[0].charAt(0).toUpperCase()}${warn[0].slice(1)}${warn.slice(1).map((w) => `; ${w}`).join('')}`);
+  if (r.kind === 'action') lines.push(scopeLine(t, he, v));
+
+  const time = span(r.ttlMs, he);
+  const approve = `/secret approve ${r.code}${r.choices ? ` <1-${r.choices}>` : ''}`;
+  const twoFactor = r.required.includes('ask-2fa');
+  const end = { swipe: null, code: '' };
+  if (twoFactor) {
+    const more = [];
+    if (r.code) more.push(t.codeFirst(approve));
+    more.push(t.twoFactor(r.verifyUrl, time));
+    if (['set-overwrite', 'set-create', 'once-drop'].includes(r.kind)) more.push(t.formOpens);
+    end.code = more.join('\n');
+  } else if (r.code) {
+    end.code = t.byCode(approve, `/secret deny ${r.code}`, time);
+    end.swipe = `${r.choices ? t.swipePick(time) : t.swipe(time)}\n${t.backup(approve)}`;
+  }
+  if (r.required.includes('owner-turn') && !r.satisfied.includes('owner-turn')) lines.push(t.ownerTurn);
+  return { body: lines.join('\n'), ...end, subject: head };
+}
+
+/** One text per language for a request. */
+export function renderApproval(request) {
+  return Object.fromEntries(LANGS.map((lang) => [lang, render(lang, request)]));
+}

@@ -1,0 +1,10 @@
+node_modules/
+.env
+.env.*
+*.kdbx
+*.key
+secrets/
+coverage/
+.DS_Store
+__pycache__/
+.hygiene-words

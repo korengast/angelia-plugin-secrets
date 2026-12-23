@@ -1,0 +1,17 @@
+[Unit]
+Description=Angelia login browser socket (only the broker's user may connect)
+Documentation=https://github.com/korengast/angelia-plugin-secrets
+
+[Socket]
+ListenStream=/run/angelia-secrets/login-browser.sock
+FileDescriptorName=login
+# The service checks the peer's uid too: mode 0600 alone would let root in.
+SocketUser=angelia-secrets
+SocketGroup=root
+SocketMode=0600
+DirectoryMode=0755
+Service=angelia-login-browser.service
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

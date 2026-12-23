@@ -1,0 +1,148 @@
+// The parts of the setup that both systems share: questions, an unfinished run, and the undo.
+
+import { Stopped } from './ask.mjs';
+import { isAlive } from './angelia.mjs';
+import { Journal, undo } from './journal.mjs';
+import { directChats, loginProfiles, ownersFor, secretsOffAt } from './people.mjs';
+
+/** A reason to stop before anything was changed. */
+export class NotReady extends Error {}
+
+const MIN_PASSWORD = 8;
+
+/** Asks which chat is the owner's; not when there is only one. */
+export async function askChat(ui, facts) {
+  const chats = directChats(facts);
+  if (chats.length === 0) throw new NotReady('Angelia has no direct chat yet. Connect your own chat first (angelia init), then run the setup again.');
+  const at = chats.length === 1 ? 0 : await ui.choose('Which chat is yours? Only this chat can say yes to a login.', chats.map((c) => c.label));
+  if (chats.length === 1) ui.say(`Your chat: ${chats[0].label}. Only this chat can say yes to a login.`);
+  const off = secretsOffAt(chats[at], facts);
+  if (off) throw new NotReady(`the routing table turns the secrets plugin off for your chat ("secrets: false" at ${off}). Then you could not answer there. Take that line out, accept the change (angelia accept), and run the setup again`);
+  return { ...chats[at], owners: ownersFor(chats[at], facts) };
+}
+
+/** How the owner says yes, for the last lines of the setup. */
+export function sayHowToAnswer(ui, { canSwipe }) {
+  ui.say(canSwipe
+    ? '  To say yes: swipe the message about the login and answer "yes" or "no".'
+    : '  To say yes: send the line "/secret approve ..." from the message about the login. Swiping the message and answering "yes" needs an Angelia newer than 0.4.48: it works after an "angelia update" to one, with no change here.');
+}
+
+/** Asks which profiles may log in. `refuse(name)` gives a reason why a profile cannot. */
+export async function askProfiles(ui, facts, chat, refuse = (_name) => null) {
+  const all = loginProfiles(facts, chat.owners);
+  const possible = all.filter((p) => p.chats.length > 0 && !refuse(p.name));
+  for (const p of all) {
+    if (p.chats.length === 0) ui.say(`The profile "${p.name}" cannot log in: other people can talk to it, or it has no chat with only you.`);
+    else if (refuse(p.name)) ui.say(`The profile "${p.name}" cannot log in: ${refuse(p.name)}.`);
+  }
+  if (possible.length === 0) throw new NotReady('no profile can log in');
+  const mine = Math.max(0, possible.findIndex((p) => p.name === chat.profile));
+  let picked = [mine];
+  if (possible.length === 1) ui.say(`The profile "${possible[0].name}" gets all logins in the vault.`);
+  else picked = await ui.chooseSome('Which profiles may ask for logins? Each one gets ALL logins in the vault.', possible.map((p) => p.name), [mine]);
+  const chosen = picked.map((i) => possible[i]);
+  for (const p of chosen) if (p.left > 0) ui.say(`"${p.name}" cannot ask for a login in ${p.left} of its groups, because other people can talk to it there.`);
+  return chosen.map(({ name, chats }) => ({ name, chats }));
+}
+
+/** The path that a person typed or dragged into the terminal. */
+export function draggedPath(text, home) {
+  let s = text.trim();
+  if (/^(['"]).*\1$/.test(s)) s = s.slice(1, -1);
+  else s = s.replace(/\\(.)/g, '$1');
+  return s.startsWith('~/') ? `${home}/${s.slice(2)}` : s;
+}
+
+export async function askNewPassword(ui) {
+  ui.say('Choose the master password of the new vault. Nobody can recover it: write it down in a safe place.');
+  for (;;) {
+    const first = await ui.secret('Master password: ');
+    if (first.length < MIN_PASSWORD) {
+      first.fill(0);
+      ui.say(`Please take at least ${MIN_PASSWORD} characters.`);
+      continue;
+    }
+    if (!isPlainText(first)) {
+      first.fill(0);
+      ui.say('This password has a character that cannot be typed again safely. Please take another one.');
+      continue;
+    }
+    const again = await ui.secret('The same again: ');
+    const same = first.equals(again);
+    again.fill(0);
+    if (same) return first;
+    first.fill(0);
+    ui.say('The two are not the same.');
+  }
+}
+
+/** UTF-8 without control characters. */
+export function isPlainText(bytes) {
+  const s = bytes.toString('utf8');
+  return Buffer.from(s, 'utf8').equals(bytes) && !/\p{Cc}/u.test(s);
+}
+
+/** Three tries. `open(password)` throws `{ invalidPassphrase: true }` for a wrong one. */
+export async function askOldPassword(ui, open) {
+  for (let n = 1; ; n++) {
+    const pw = await ui.secret('Master password of this vault: ');
+    try {
+      await open(pw);
+      return pw;
+    } catch (err) {
+      pw.fill(0);
+      if (err?.invalidPassphrase !== true) throw new NotReady(`the vault cannot be opened: ${err.message}`);
+      if (n === 3) throw new NotReady('the password does not open this vault');
+      ui.say('This password does not open the vault.');
+    }
+  }
+}
+
+/** A run that did not end (a power cut): offers to put things back first. */
+export async function finishOldRun(ui, root, undoRun) {
+  for (const j of Journal.list(root).filter((x) => x.data.state !== 'done').reverse()) {
+    if (j.data.state === 'running' && j.data.pid !== process.pid && isAlive(j.data.pid)) throw new NotReady('the setup already runs in another window');
+    ui.say('An earlier run of the setup stopped half way.');
+    if (!await ui.yes('Put everything back as it was before that run?')) throw new Stopped('the earlier run has to go back first');
+    await report(ui, await undoRun(j));
+  }
+}
+
+/** --undo: takes the last finished run back. */
+export async function undoLast(ui, root, undoRun) {
+  const last = Journal.list(root).at(-1);
+  if (!last) {
+    ui.say('There is nothing to undo.');
+    return;
+  }
+  if (!await ui.yes(`Take the setup of ${last.dir.split('/').pop()} back?`, false)) throw new Stopped();
+  await report(ui, await undoRun(last));
+}
+
+async function report(ui, notes) {
+  for (const n of notes) ui.say(`- ${n}`);
+  ui.say(notes.length > 0 ? 'The rest is as it was before.' : 'Everything is as it was before.');
+}
+
+/**
+ * Runs the steps with their `ok` lines. On an error or Ctrl-C it undoes all of them.
+ * @param {{ ui: any, journal: Journal, signal?: AbortSignal, steps: [string, () => any][], undoRun: (j: Journal) => Promise<string[]> }} o
+ */
+export async function runSteps({ ui, journal, signal, steps, undoRun }) {
+  try {
+    for (const [name, step] of steps) {
+      signal?.throwIfAborted();
+      const said = await step();
+      ui.say(`ok  ${typeof said === 'string' ? said : name}`);
+    }
+    signal?.throwIfAborted();
+    journal.finish();
+  } catch (err) {
+    ui.say('It did not work. I put everything back.');
+    for (const n of await undoRun(journal)) ui.say(`- ${n}`);
+    throw err;
+  }
+}
+
+export { undo };

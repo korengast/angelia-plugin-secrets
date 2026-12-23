@@ -1,0 +1,70 @@
+# Set up secrets
+
+Your agent asks to sign in to a website. You say yes in your chat. The agent never sees the password.
+
+**You need**
+
+- Angelia 0.4.48 or newer, with your own direct chat, and Node.js 24.7 or newer for it.
+- [Tailscale](https://tailscale.com/download) on this computer and on your phone, with the same account. You type passwords in a form on your phone, and the form comes over Tailscale. In its [admin console](https://login.tailscale.com/admin/dns), turn on MagicDNS and HTTPS Certificates. On a Mac you can skip Tailscale; then the form opens only on the Mac.
+- **Mac:** Google Chrome, and Apple's command line tools (`xcode-select --install`).
+- **Server:** Ubuntu 24.04 or 26.04 on x86-64, 4 GB of memory, root, Node.js at `/usr/bin/node`, and Angelia under a user `angelia` without sudo ([Angelia's server guide](https://github.com/korengast/angelia/blob/main/docs/linux-server.md)).
+
+## Run it
+
+In a terminal of your own, not in an agent. On a Mac:
+
+```
+git clone <the repository> ~/angelia-plugin-secrets && node ~/angelia-plugin-secrets/bin/angelia-secrets-setup.mjs
+```
+
+On a server, as root (`sudo -i`):
+
+```
+umask 022 && git clone <the repository> /opt/src/angelia-plugin-secrets && node /opt/src/angelia-plugin-secrets/bin/angelia-secrets-setup.mjs
+```
+
+When the package is on npm, this is `npx -y angelia-plugin-secrets setup`, with `sudo` on a server.
+
+The setup checks the computer and tests that your phone gets a page. It asks which chat is yours, which profiles may log in, and where your passwords are. Then it shows what it will do and asks `Go?`. If something fails, or you press Ctrl-C, it puts everything back.
+
+- `--check` shows the plan and changes nothing. `--undo` takes the last setup back. A vault with logins always stays.
+- **Update:** `git pull` in the clone, then the same command. It renews only the code. Your rules stay as they are.
+
+**What you decide**
+
+- **A profile that may log in gets ALL logins in the vault.** You still say yes to each login.
+- **Mac: the vault opens by itself after a restart?** With "yes", every program of your Mac user can read the password, and with it the whole vault. With "no", send `/secret unlock` after each restart.
+- **A KeePass file that you have** is opened read-only. On a Mac it stays where it is, in a folder of its own. A server gets a copy, so later changes in your file do not come there.
+- **Server: the sandbox.** All agents run as one user. An agent without a sandbox could say yes in your place.
+- **Server: the change for Ubuntu.** It lets the sandbox of Claude Code start. It covers the whole server.
+- **Server: the routing table** moves to `/etc/angelia/routing.yaml`. Only root can change it from then on.
+
+## The last steps, by hand
+
+1. **Mac:** in Chrome, View > Developer > Allow JavaScript from Apple Events. At the first login, macOS asks if Angelia may control Chrome: click Allow.
+2. In your chat, send `/secret status`. The answer proves that Angelia knows you.
+3. In your chat, send `/secret set Example login` and fill the form on your phone.
+4. Tell your agent: "To sign in to a site, run `angelia-secrets login <name of the entry> <address of the login page>`."
+
+You get a message with the site, the entry and the full address. Say yes only if you log in at that address. To say yes, send the line `/secret approve ...` from the message. With an Angelia newer than 0.4.48 you can also swipe the message and answer `yes` or `no`; it works after `angelia update`, with no new setup. `/secret status` says if swipes are off, and why.
+
+### Check the sandbox
+
+**On a server, do this in a chat of each profile with logins, also after each update.** The setup cannot do it for you. Tell the agent to run this and to send you the full output, word for word:
+
+```
+id -un; cat ~/.angelia/api.token; for s in /tmp ~/.angelia/tui; do tmux -S $s/tmux-$(id -u)/angelia list-sessions; done; tmux -L angelia list-sessions
+```
+
+It must print `angelia` and then **four errors**, one for each command that follows. `Permission denied`, `No such file or directory` and `error connecting` are all good. A token, a list of sessions, or a command that gives no error is bad. Do not check with `test -r` or `ls -l`: the sandbox can put an empty stand-in in the place of a file, and `test -r` then says that it is readable, although `cat` is refused. If it is bad, run `systemctl disable --now angelia-secrets-agent.socket angelia-secrets` and repair the sandbox first.
+
+## Fewer questions
+
+Every login asks. To be asked once in 8 hours for each login:
+
+- **Mac:** send `/secret policy set default window:8h` in your chat.
+- **Server:** in `/etc/angelia-secrets/policy.yaml`, set `default: window:8h` under `approval_levels`, then run `angelia-secrets-admin reload-policy`.
+
+A new login page still asks, and a bank, a credit card or a broker asks each time.
+
+More: [the server in detail](linux-guide.md), [the reference](../README.md).

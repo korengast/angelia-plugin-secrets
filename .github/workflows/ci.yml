@@ -1,0 +1,159 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch: # a run by hand does everything, or one job only
+    inputs:
+      only:
+        description: What to run
+        type: choice
+        options: [everything, broker on ubuntu-26.04]
+
+# A new push to a pull request stops the run of the push before it. Runs on main are not stopped.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: ${{ !startsWith(inputs.only, 'broker') }}
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.x'
+      - name: Node version (engines needs >= 24.7.0)
+        run: node -e "const [a,b]=process.versions.node.split('.').map(Number); if (a<24||(a===24&&b<7)) { console.error('node ' + process.version + ' < 24.7.0'); process.exit(1); } console.log(process.version)"
+      - name: Linux unit files expect node at /usr/bin/node (systemd-analyze verify)
+        if: runner.os == 'Linux'
+        run: sudo ln -sf "$(command -v node)" /usr/bin/node
+      - name: Install dev tools (oxlint, typescript; package-lock.json)
+        run: npm ci --ignore-scripts
+      - name: Syntax
+        run: |
+          set -e
+          for f in $(git ls-files '*.mjs'); do node --check "$f"; done
+          for f in $(git ls-files '*.sh'); do bash -n "$f"; done
+      - name: Vendor verify
+        run: node scripts/build-vendor-kdbxweb.mjs --verify
+      - name: Shellcheck
+        run: |
+          if ! command -v shellcheck >/dev/null; then brew install shellcheck; fi
+          shellcheck --version | sed -n 2p
+          npm run check:shell
+      - name: Python compile (repo .py, embedded scripts, shell heredocs)
+        run: npm run check:python
+      - name: Lint
+        run: npm run lint
+      - name: Typecheck (tsc --noEmit, checkJs)
+        run: npm run typecheck
+      - name: Use the image's Chrome for the page script test (Linux only, empty profile)
+        if: runner.os == 'Linux'
+        run: echo "ANGELIA_TEST_CHROME=$(command -v google-chrome)" >> "$GITHUB_ENV"
+      - name: Test with coverage
+        run: npm run test:coverage
+
+  # The login browser jobs take most of the minutes. In a pull request they run only when a file that they
+  # test differs from the base branch. Otherwise GitHub shows them as skipped, and this job says so.
+  # When this job fails, the run is red. `test/ci-login-files.test.mjs` checks the list.
+  login-files:
+    name: does this change the login browser?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      parts: ${{ steps.look.outputs.parts }}
+      systems: ${{ steps.look.outputs.systems }}
+      extra: ${{ steps.look.outputs.extra }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2 # a pull request is checked out as a merge commit: its first parent is the base branch
+      - id: look
+        env:
+          ONLY: ${{ inputs.only }}
+          # The "broker" part uses nearly all of the plugin, so any code change starts that one part.
+          CODE_FILES: ^(src|bin|vendor)/
+          LOGIN_FILES: ^(src/(login-browser|shared)/|src/broker/(login-pages|security/(fs-safe|python-path))\.mjs$|bin/angelia-login-browser|deploy/|ci/|test/(helpers/|exact-page|login-browser|login-session)|package(-lock)?\.json$|\.github/)
+        run: |
+          set -euo pipefail
+          parts='["pages", "network", "session", "broker", "system"]'
+          # The current Node.js too, and an early warning, not a gate: does the newest Playwright still take the ws+unix: address?
+          extra='[{"os": "ubuntu-26.04", "part": "pages", "node": "26.x"}, {"os": "ubuntu-26.04", "part": "newest-playwright", "node": "24.x"}]'
+          systems='["ubuntu-24.04", "ubuntu-26.04"]'
+          if [[ "$ONLY" == broker* ]]; then
+            parts='["broker"]'; systems='["ubuntu-26.04"]'
+            extra='[{"os": "ubuntu-26.04", "part": "broker", "node": "24.x"}]' # equal to that one job, so it adds none
+          elif [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            files=$(git diff --name-only --no-renames HEAD^1 HEAD)
+            if ! grep -qE "$LOGIN_FILES" <<<"$files"; then
+              # Equal to a job that runs already, so it adds none. An empty list can be an error for GitHub.
+              extra='[{"os": "ubuntu-26.04", "part": "broker", "node": "24.x"}]'
+              if grep -qE "$CODE_FILES" <<<"$files"; then parts='["broker"]'; else parts='[]'; fi
+            fi
+          fi
+          { echo "parts=$parts"; echo "extra=$extra"; echo "systems=$systems"; } >> "$GITHUB_OUTPUT"
+          if [ "$parts" = '[]' ]; then echo "NOT TESTED here: the login browser. No code changed. The run on main tests it."; else echo "Login browser jobs that run: $parts"; fi | tee -a "$GITHUB_STEP_SUMMARY"
+
+  login-browser:
+    needs: login-files
+    if: needs.login-files.outputs.parts != '[]'
+    name: login browser, ${{ matrix.part }} (${{ matrix.os }}, node ${{ matrix.node }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.login-files.outputs.systems) }}
+        part: ${{ fromJSON(needs.login-files.outputs.parts) }}
+        node: ['24.x']
+        include: ${{ fromJSON(needs.login-files.outputs.extra) }}
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.part == 'newest-playwright' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Versions
+        run: |
+          uname -r; systemctl --version | head -1; node --version
+          /opt/google/chrome/chrome --version
+          sysctl kernel.apparmor_restrict_unprivileged_userns
+      - name: Python Playwright, the agent's tool
+        if: matrix.part == 'pages' || matrix.part == 'session' || matrix.part == 'broker' || matrix.part == 'newest-playwright'
+        env:
+          PACKAGE: ${{ matrix.part == 'newest-playwright' && 'playwright' || 'playwright==1.65.3' }}
+        run: |
+          sudo python3 -m venv /opt/pw || { sudo apt-get update -q && sudo apt-get install -yq python3-venv && sudo python3 -m venv /opt/pw; }
+          sudo /opt/pw/bin/pip install -q "$PACKAGE"
+          /opt/pw/bin/python --version; /opt/pw/bin/pip list 2>/dev/null | grep -i playwright
+      - name: The login flow, the password check and the agent's session, in Google Chrome against the sample site
+        if: matrix.part == 'pages'
+        env:
+          ANGELIA_LOGIN_TEST_CHROME: /opt/google/chrome/chrome
+          ANGELIA_TEST_PLAYWRIGHT_PYTHON: /opt/pw/bin/python
+        run: node --test --test-timeout=120000 test/login-browser-chrome.test.mjs test/login-session-chrome.test.mjs
+      - name: Ordinary page work with the newest Playwright
+        if: matrix.part == 'newest-playwright'
+        env:
+          ANGELIA_LOGIN_TEST_CHROME: /opt/google/chrome/chrome
+          ANGELIA_TEST_PLAYWRIGHT_PYTHON: /opt/pw/bin/python
+        run: node --test --test-timeout=120000 --test-name-pattern="Python Playwright" test/login-session-chrome.test.mjs
+      - name: Installer, unit, users, network rules, sandbox, crashes and uninstall, on the real system
+        if: matrix.part != 'pages' && matrix.part != 'newest-playwright'
+        run: |
+          sudo install -m 755 "$(command -v node)" /usr/bin/node
+          sudo cp -r --no-preserve=mode,ownership . /srv/plugin
+          sudo chmod -R go-w /srv/plugin
+          cd /srv/plugin && sudo env GITHUB_ACTIONS=1 /usr/bin/node ci/login-browser-system.mjs ${{ matrix.part }}

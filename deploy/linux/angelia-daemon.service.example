@@ -1,0 +1,76 @@
+# Example system-level systemd unit for running Angelia under Mode C broker isolation.
+#
+# Why a root-owned /etc/systemd/system/angelia.service is required on Linux for Mode C:
+# 1. `angelia-secrets` runs `systemctl show -p ActiveState -p MainPID angelia.service` to verify
+#    daemon identity over SO_PEERCRED for `/daemon/notices`, `/owner/approve`, `/owner/delete`,
+#    and `owner-turn` proofs. A per-user unit (`~/.config/systemd/user/angelia.service`) exposes
+#    its D-Bus manager only to the same UID and can be modified by that user directly.
+# 2. Root ownership prevents agents running as `angelia` from editing `angelia.service` while
+#    still letting `angelia` join the shared `angelia-origin` group for `/run/angelia-origin/turn-origin.sock`.
+# 3. Limit: the broker trusts this unit's MainPID, not the code it runs. So the code
+#    and config must be root-owned: install angelia with `npm install -g --ignore-scripts --prefix /usr angelia-gateway`
+#    (/usr/lib/node_modules, /usr/bin/angelia), and make routing.yaml root:angelia 0640.
+#    Never point ExecStart at the angelia home or nvm. Give angelia no polkit/sudo rights over
+#    this unit. Only state (sessions, logs) stays writable.
+
+[Unit]
+Description=Angelia daemon (Mode C)
+After=network-online.target angelia-secrets-agent.socket
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=angelia
+Group=angelia
+SupplementaryGroups=angelia-origin
+WorkingDirectory=/home/angelia/.angelia
+Environment=HOME=/home/angelia
+Environment=ANGELIA_STATE_DIR=/home/angelia/.angelia
+Environment=ANGELIA_CONFIG=/etc/angelia/routing.yaml
+# No folder of the angelia user here: an agent could put a program there that the daemon then starts.
+# A CLI in that user's home is named in the routing table (profile key `bin`).
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=LANG=C.UTF-8
+# tmux puts its socket here and not in /tmp. The sandbox of each profile hides this folder, because a
+# command in Angelia's tmux server runs outside of the sandbox. (Only a profile with allowAllUnixSockets can
+# connect to a socket at all, but a profile with logins needs that.) tmux does not start when it is missing.
+Environment=TMUX_TMPDIR=/home/angelia/.angelia/tui
+ExecStartPre=/usr/bin/mkdir -p -m 700 /home/angelia/.angelia/tui
+# The code (npm -g link in /usr/bin) belongs to root, and so does the routing table (root:angelia 0640).
+# `install-broker.sh --daemon` checks both, and each folder and link on the way.
+ExecStart=/usr/bin/node /usr/bin/angelia daemon /etc/angelia/routing.yaml
+# Only this unit's main process may change MainPID (no sd_notify or PID file from children).
+NotifyAccess=none
+NoNewPrivileges=yes
+ProtectSystem=strict
+# The agents run inside this unit and write to the home. The daemon makes turn-origin.sock in
+# /run/angelia-origin. The code and the routing table are in none of these.
+ReadWritePaths=/home/angelia /run/angelia-origin
+# Sockets that start programs outside of an agent's sandbox: an old tmux server, a desktop or an ssh-agent
+# in /tmp (its own /tmp here), systemd's user manager, screen, containers, and a VNC desktop.
+PrivateTmp=yes
+InaccessiblePaths=-/run/user -/run/screen -/run/docker.sock -/run/containerd -/run/podman -/run/incus -/var/lib/incus -/var/snap/lxd -/run/snapd.socket -/run/tailscale -/home/angelia/.vnc
+# Not "yes": it puts mounts on /proc, and then bwrap (the agents' sandbox) cannot mount its own /proc.
+ProtectKernelTunables=no
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+# Keep this off. With ProtectControlGroups, systemd binds the unit's memory.pressure file into its
+# mounts. A process that keeps these mounts after its cgroup is gone (a tmux server started elsewhere, or
+# in a unit that does not end its processes) cannot start a sandbox (bwrap): "Can't bind mount ...
+# memory.pressure: Invalid argument". A restart of this unit ends its tmux panes, so it is a precaution.
+MemoryPressureWatch=off
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+# Also what makes /restart in a chat work without root: the daemon ends with an exit code that is not 0. Do not
+# add SuccessExitStatus= or RestartPreventExitStatus=.
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=20
+# journal, not append:<home path>: systemd opens append: files as root, and an agent could
+# replace that file with a symlink to a root-owned file.
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

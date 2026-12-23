@@ -1,0 +1,80 @@
+[Unit]
+Description=Angelia login browser (signs in to websites in a clean Chrome, under its own user)
+Documentation=https://github.com/korengast/angelia-plugin-secrets
+Requires=angelia-login-browser.socket angelia-login-session.socket
+After=angelia-login-browser.socket angelia-login-session.socket network-online.target
+
+[Service]
+Type=simple
+NotifyAccess=none
+# Its own user: a bug in Chrome must not reach the broker's vault, the pinned scripts or the agent.
+User=angelia-login-browser
+Group=angelia-login-browser
+Sockets=angelia-login-browser.socket angelia-login-session.socket
+# Profiles live in this tmpfs folder. systemd removes it at each stop, also after a crash.
+RuntimeDirectory=angelia-login-browser
+RuntimeDirectoryMode=0700
+Environment=ANGELIA_LOGIN_WORK_DIR=/run/angelia-login-browser
+Environment=ANGELIA_LOGIN_BROKER_USER=angelia-secrets
+Environment=ANGELIA_LOGIN_AGENT_USER=angelia
+Environment=ANGELIA_LOGIN_CHROME=/opt/google/chrome/chrome
+Environment=PATH=/usr/bin:/bin
+Environment=NODE_OPTIONS=--disable-proto=throw
+ExecStart=/usr/bin/node /opt/angelia-secrets/bin/angelia-login-browser.mjs
+
+# Limits for all browsers of this service together (3 at most: one login and two open sessions).
+# No swap: a page of memory with a password must not reach the disk.
+MemoryMax=2G
+MemorySwapMax=0
+TasksMax=1024
+# Chrome loses one page when memory runs out; the other login goes on.
+OOMPolicy=continue
+# 1, not 0: with a core handler program (core_pattern "|..."), the kernel ignores 0 and stops at 1.
+LimitCORE=1
+
+# Chrome's own sandbox makes user, pid and network namespaces, and uses chroot and seccomp. The unit
+# allows these and nothing more. Under the broker unit's rules Chrome does not start.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+RestrictNamespaces=user pid net
+SystemCallFilter=@system-service @sandbox chroot unshare
+SystemCallFilter=~@debug process_vm_readv process_vm_writev
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+# With ProtectControlGroups, systemd binds memory.pressure into the unit's mounts. Nothing here reads it.
+MemoryPressureWatch=off
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+InaccessiblePaths=-/etc/angelia-secrets -/var/lib/angelia-secrets -/run/angelia-origin -/run/dbus -/run/tailscale
+# A web page must not reach this server's own services, its private networks (LAN, VPC, Tailscale) or
+# a cloud's metadata address. The installer adds the addresses that the server has at that time. It
+# cannot see a public address that the provider maps to the server from outside (NAT).
+# An allowed address wins over a denied one, for each of its ports. So nothing is allowed here, not even
+# systemd-resolved at 127.0.0.53: the unit asks the real DNS servers from its file (the line below;
+# without systemd-resolved, /etc/resolv.conf stays as it is). If one of them has a private address, the
+# installer allows that address. For a login page on a private address, use a drop-in (see the README).
+IPAddressDeny=localhost link-local multicast
+IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7
+BindReadOnlyPaths=-/run/systemd/resolve/resolv.conf:/etc/resolv.conf
+# Keep MemoryDenyWriteExecute off: V8 (Node and Chrome) makes code at run time.
+
+# Every Chrome process ends with the service.
+KillMode=control-group
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=5

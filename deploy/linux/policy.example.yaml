@@ -1,0 +1,94 @@
+# /etc/angelia-secrets/policy.yaml (0640 root:angelia-secrets)
+# Single source of truth for secrets policy, pinned scripts, ACLs, and transport wiring.
+# Fails closed until owners, actions, and profiles are configured explicitly.
+
+version: 1
+
+angelia_user: angelia
+workspace_dirs:
+  - /home/angelia/.angelia/workspace
+
+# Restrict `/secret` DM commands to authorized instance owner IDs (match turn_origin.owners):
+# owners:
+#   - whatsapp:15550100001
+owners: []
+
+vault:
+  # A new, empty KeePass vault with its key file next to it; the broker makes both at its first start.
+  # Website logins need this backend. Add logins from the owner's chat: /secret set <name> login
+  backend: kdbx
+  path: /var/lib/angelia-secrets/vault.kdbx
+  unlock: unattended
+  auto_relock_minutes: 0
+  sync:
+    kind: none
+  # Optional Strongbox (KDBX 4) + Google Drive sync example:
+  # kdbx_cipher: aes-256
+  # kdbx_kdf: argon2d
+  # sync:
+  #   kind: gdrive
+  #   file_id: "<drive-file-id>"
+  #   credentials_path: /var/lib/angelia-secrets/gdrive-oauth.json
+  #   scope: drive.file
+  #   auto_sync_on_write: false
+
+runner:
+  uid_user: angelia-secrets-run
+
+transport:
+  drop_default: tailscale
+  drop_ttl_seconds: 600
+  tailnet_2fa_port: 9443
+  tailscale_drop_port: 8443
+  tailscale_reset_all: false
+  daemon_systemd_unit: angelia.service
+  turn_origin_socket: /run/angelia-origin/turn-origin.sock
+  agent_group: angelia
+  # For ask-2fa passkeys over tailscale serve:
+  # tailnet_origin: https://your-host.tailnet.ts.net:9443
+  # rp_id: your-host.tailnet.ts.net
+
+actions:
+  # Website login with the login browser (install-broker.sh --login-browser). It does nothing until a
+  # profile below gets it. A profile that gets it may ask for every login in the vault.
+  web-login:
+    builtin: login-browser
+    approval: [ask]
+  # Example pinned script action (put script under /etc/angelia-secrets/scripts/ mode 0750 root:angelia-secrets):
+  # sync-crm:
+  #   script: /etc/angelia-secrets/scripts/sync-crm.sh
+  #   sha256: "<64-hex-sha256-of-script-bytes>"
+  #   secrets: [CRM_API_KEY]
+  #   inject: fd
+  #   allow_args: ["^--dry-run$"]
+  #   approval: auto
+  #   timeout_seconds: 60
+
+# How often the owner is asked for a login. A new login page always asks, at every level.
+# Less often, for example: "default: window:8h". Bank, card and broker sites, and
+# entries tagged bank or money, keep their own level.
+approval_levels:
+  default: every
+  money: every
+  money_tags: [bank, money]
+# More bank, card or broker sites than the built-in list, each with its subdomains:
+# money_hosts: [broker.example]
+
+env_targets: {}
+  # Example broker-owned .env target (unreadable by angelia agents):
+  # worker:
+  #   path: /var/lib/angelia-secrets/worker.env
+  #   keys: [CRM_API_KEY]
+  #   mode: 0o600
+
+profiles: {}
+  # Example profile bindings (absent profiles are denied everything). The name is the Angelia profile:
+  # assistant:
+  #   allow_actions: [web-login]
+  # ops:
+  #   allow_secrets: [CRM_API_KEY]
+  #   allow_actions: [sync-crm]
+  #   allow_request: true
+  #   accept_edits_sandboxed: true
+  #   chats:
+  #     - whatsapp:15550100001

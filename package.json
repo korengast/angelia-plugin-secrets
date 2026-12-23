@@ -1,0 +1,53 @@
+{
+  "name": "angelia-plugin-secrets",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Angelia plugin: secrets broker",
+  "type": "module",
+  "license": "MIT",
+  "main": "./src/plugin/index.mjs",
+  "exports": {
+    ".": "./src/plugin/index.mjs"
+  },
+  "bin": {
+    "angelia-secrets-broker": "./bin/angelia-secrets-broker.mjs",
+    "angelia-secrets-admin": "./bin/angelia-secrets-admin.mjs",
+    "angelia-secrets": "./bin/angelia-secrets.mjs",
+    "angelia-secrets-setup": "./bin/angelia-secrets-setup.mjs",
+    "angelia-plugin-secrets": "./bin/angelia-secrets-setup.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "bin/",
+    "src/",
+    "vendor/",
+    "deploy/",
+    "docs/",
+    "examples/",
+    "!**/__pycache__",
+    "scripts/setup-easy-login.mjs"
+  ],
+  "engines": {
+    "node": ">=24.7.0"
+  },
+  "angelia": {
+    "apiVersion": 1,
+    "name": "secrets"
+  },
+  "scripts": {
+    "test": "node --test",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-exclude='test/**' --test-coverage-exclude='vendor/**'",
+    "lint": "oxlint --deny-warnings --ignore-pattern vendor/ .",
+    "typecheck": "tsc -p .",
+    "check:python": "node scripts/check-python.mjs",
+    "check:shell": "shellcheck $(git ls-files '*.sh')",
+    "bench:mode-a": "node scripts/bench-mode-a-block.mjs"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "oxlint": "1.86.0",
+    "typescript": "7.1.2",
+    "yaml": "2.9.1"
+  }
+}
