@@ -24,6 +24,7 @@ import {
   isValidDropForm,
   isValidDropKind,
   isValidDropTransport,
+  isVaultPasswordKind,
 } from './drops.mjs';
 import {
   ENTRY_ALIASES_FIELD,
@@ -46,12 +47,14 @@ import { codeIsLate, runWebLogin, parseLoginAddress } from './web-login.mjs';
 import { SELECTOR_FIELDS } from './login-action.mjs';
 import { unixSocketJsonRequest } from '../shared/http-transport.mjs';
 import { TAB_ID_RE, readChromeTabUrl } from '../shared/chrome-tab.mjs';
-import { applyPolicyEdit, assertPinsKept, summarizePolicy, vaultCoreChanged, twoFactorConfigProblem, twoFactorLevels, twoFactorUses } from './policy-edit.mjs';
+import { applyKeychainEdit, applyPolicyEdit, assertOnlyKeychainChanged, assertPinsKept, summarizePolicy, vaultCoreChanged, twoFactorConfigProblem, twoFactorLevels, twoFactorUses } from './policy-edit.mjs';
 import { exportAngeliaEnv, exportEnvTarget } from './runners/env-export.mjs';
 import { RUNNER_USER_LINUX_ONLY, isRunnerUidPoisoned, poisonRunnerUid, reapRunnerUidProcesses, resolveRunnerIdentityAsync, runPinnedAction, validateActionArgs, withRunnerUidLock } from './runners/script-runner.mjs';
 import { assertAbsoluteSafePath, readFileSafe, resolveUserIds, verifyParentDirSafe, writeFileAtomicSafe } from './security/fs-safe.mjs';
 import { sanitizeGDriveError } from './storage/sync-gdrive.mjs';
+import { createVaultFromPolicy } from './storage/factory.mjs';
 import { zeroBuffer } from './storage/vault.mjs';
+import { chatItem, sameItem, storeProblem } from '../shared/keychain.mjs';
 import { DropServer } from './web/drop-server.mjs';
 import { TWO_FACTOR_OFF, entryPortNotice, newFactorNotice, twoFactorOffNotice } from './approval-text.mjs';
 import { TunnelManager } from './web/tunnels.mjs';
@@ -67,6 +70,7 @@ const ENTRY_MISS_LIMIT = 5;
 // A signed-in browser of the login service ends after this time at the latest.
 const WEB_SESSION_MS = 30 * 60_000;
 const NO_LOGIN_SERVICE_ERROR = 'the login browser is not installed or not started on this server; the server admin runs deploy/install-broker.sh --login-browser --enable';
+const NO_KEYCHAIN_ERROR = 'auto-unlock is only for a Mac';
 const VAULT_LOCKED_ERROR = 'the vault is locked, send /secret unlock';
 const SCRIPT_CHANGED_ERROR = 'the script changed, send /restart (if it stays, the owner must check its pin in the policy)';
 // Fields that only say where a value may go, not a value to use.
@@ -330,6 +334,8 @@ export class BrokerCore {
   #shuttingDown = false;
   /** @type {{ ok: boolean, reason?: string, text?: string } | null} */
   #autoUnlock = null;
+  /** The login Keychain of a Mac (src/shared/keychain.mjs), or null: no auto-unlock here. */
+  #keychain;
 
   /** @param {Record<string, any>} opts0 */
   constructor({
@@ -377,6 +383,7 @@ export class BrokerCore {
     // Linux website login: the socket of the login service, and how to ask it (a test seam).
     loginSocket = null,
     loginRequest = unixSocketJsonRequest,
+    keychain = null,
     maxUnlockFailures = UNLOCK_LOCKOUT_THRESHOLD,
     maxBootstrapUnlockFailures = BOOTSTRAP_UNLOCK_LOCKOUT_THRESHOLD,
     maxUnlockCreates = MAX_UNLOCK_DROP_CREATES_PER_WINDOW,
@@ -433,6 +440,7 @@ export class BrokerCore {
     this.#tabReadWaitMs = tabReadWaitMs;
     this.#loginSocket = loginSocket;
     this.#loginRequest = loginRequest;
+    this.#keychain = keychain;
     this.#maxUnlockFailures = Number.isInteger(maxUnlockFailures) && maxUnlockFailures > 0 ? maxUnlockFailures : UNLOCK_LOCKOUT_THRESHOLD;
     this.#maxBootstrapUnlockFailures =
       Number.isInteger(maxBootstrapUnlockFailures) && maxBootstrapUnlockFailures > 0
@@ -1621,6 +1629,20 @@ export class BrokerCore {
       return this.#handleOwnerPolicy(body);
     }
 
+    if (m === 'POST' && path === '/owner/auto-unlock') {
+      const peerAuth = await this.#verifyDaemonPeer(meta);
+      const auth = peerAuth.ok ? this.#assertConfiguredOwner(body?.ownerId) : peerAuth;
+      if (!auth.ok) {
+        this.#recordThrottledAudit('owner-auto-unlock:denied', { op: 'owner-auto-unlock', caller: 'agent', verdict: 'denied', detail: auth.error });
+        return { status: auth.status, json: { ok: false, error: auth.error } };
+      }
+      if (!this.#keychain) return { status: 400, json: { ok: false, error: NO_KEYCHAIN_ERROR } };
+      if (body?.op === 'status') return { status: 200, json: { ok: true, ...await this.#autoUnlockState() } };
+      // There is no "on" here: that needs the vault password, from the form (/owner/drop/create).
+      if (body?.op === 'off') return this.#turnAutoUnlockOff(body.ownerId);
+      return { status: 400, json: { ok: false, error: 'op must be status or off' } };
+    }
+
     if (m === 'POST' && path === '/owner/pages') {
       const peerAuth = await this.#verifyDaemonPeer(meta);
       const auth = peerAuth.ok ? this.#assertConfiguredOwner(body?.ownerId) : peerAuth;
@@ -2735,7 +2757,7 @@ export class BrokerCore {
       return { status: 400, json: { ok: false, error: 'drop transport must be "localhost", "tailscale", or "cloudflared"' } };
     }
 
-    if (kind === 'unlock' && effectiveTransport === 'cloudflared') {
+    if (isVaultPasswordKind(kind) && effectiveTransport === 'cloudflared') {
       this.#recordThrottledAudit('drop-create:h8-denied', {
         op: 'drop-create',
         caller: callerId,
@@ -2878,14 +2900,23 @@ export class BrokerCore {
           return gateRes.response;
         }
       }
-    } else if (kind === 'unlock') {
+    } else if (isVaultPasswordKind(kind)) {
+      if (kind === 'auto-unlock') {
+        // Only for an owner in the chat, who saw the warning there.
+        if (!this.#keychain || caller !== 'daemon-owner') return { status: 400, json: { ok: false, error: NO_KEYCHAIN_ERROR } };
+        try {
+          this.#prepareKeychainEdit(this.#policyKeychainItem() ?? this.#chatKeychainItem());
+        } catch (err) {
+          return { status: 400, json: { ok: false, error: err?.message || 'the policy cannot be changed' } };
+        }
+      }
       if (this.#unlockManager.mode !== 'sealed') {
         return {
           status: 400,
           json: { ok: false, error: 'vault unlock drops are only needed when policy.vault.unlock is "sealed"' },
         };
       }
-      if (this.#vault.isUnlocked()) {
+      if (kind === 'unlock' && this.#vault.isUnlocked()) {
         return { status: 409, json: { ok: false, error: 'vault is already unlocked' } };
       }
       const lockout = this.#checkUnlockLockout();
@@ -3083,7 +3114,7 @@ export class BrokerCore {
     } catch (err) {
       return { status: err?.status ?? 400, json: { ok: false, error: err.message } };
     }
-    if (kind === 'unlock') {
+    if (isVaultPasswordKind(kind)) {
       this.#unlockDropCreateTimestamps.push(this.#now());
     }
 
@@ -3335,109 +3366,120 @@ export class BrokerCore {
     });
   }
 
-  async #handleNonSetDrop(drop, { secretBuf }) {
-    if (drop.kind === 'unlock') {
-      const lockout = this.#checkUnlockLockout();
-      if (lockout.locked) {
-        return {
-          ok: false,
-          invalidPassphrase: false,
-          status: 429,
-          json: {
-            ok: false,
-            error: `vault unlock is temporarily locked after repeated failed attempts; retry in ${lockout.retryAfterSeconds}s`,
-          },
-        };
+  /** The answer when too many wrong vault passwords came in, else null. */
+  #vaultPasswordLockout() {
+    const lockout = this.#checkUnlockLockout();
+    if (!lockout.locked) return null;
+    return {
+      ok: false,
+      invalidPassphrase: false,
+      status: 429,
+      json: {
+        ok: false,
+        error: `vault unlock is temporarily locked after repeated failed attempts; retry in ${lockout.retryAfterSeconds}s`,
+      },
+    };
+  }
+
+  /** The password of a form did not open the vault: counted, and the answer. */
+  #vaultPasswordFailed(drop, err) {
+    const isAuthFail = this.#isUnlockAuthError(err);
+    this.#recordThrottledAudit(`drop-${drop.kind}:failed`, {
+      op: `drop-${drop.kind}`,
+      caller: drop.ownerId,
+      target: 'vault',
+      verdict: isAuthFail ? 'failed' : 'error',
+      detail: err?.message || String(err),
+    });
+    if (isAuthFail && err?.unverifiedBootstrap === true) {
+      const t = this.#now();
+      this.#bootstrapUnlockFailureTimestamps = this.#bootstrapUnlockFailureTimestamps.filter(
+        (ts) => t - ts < UNLOCK_LOCKOUT_WINDOW_MS,
+      );
+      this.#bootstrapUnlockFailureTimestamps.push(t);
+      if (this.#bootstrapUnlockFailureTimestamps.length >= this.#maxBootstrapUnlockFailures) {
+        this.#bootstrapUnlockLockedUntil = t + UNLOCK_LOCKOUT_DURATION_MS;
+        for (const kind of ['unlock', 'auto-unlock']) this.#dropStore.cancelByKind(kind);
+        try {
+          this.#audit?.record({
+            op: 'drop-bootstrap-unlock-lockout',
+            caller: drop.ownerId,
+            target: 'vault-bootstrap',
+            verdict: 'locked',
+            detail: `threshold=${this.#maxBootstrapUnlockFailures}`,
+          });
+        } catch (err) {
+          // Best-effort security alert audit.
+          logMetadataOnly('core', 'drop-bootstrap-unlock-lockout-audit-failed', err);
+        }
+        this.emitNotice({
+          type: 'security-alert',
+          text: 'SECURITY ALERT: Repeated failed unlock attempts against unverified bootstrapped vault; unlock drops locked for 15 minutes. Run angelia-secrets-admin rebootstrap (or restart the broker after offline rebootstrap) to reset.',
+        });
       }
+      return {
+        ok: false,
+        invalidPassphrase: true,
+        unverifiedBootstrap: true,
+        status: 403,
+        json: {
+          ok: false,
+          error:
+            'passphrase did not decrypt unverified bootstrapped vault; verify passphrase or run angelia-secrets-admin rebootstrap',
+          unverifiedBootstrap: true,
+        },
+      };
+    }
+    if (isAuthFail) {
+      const t = this.#now();
+      this.#unlockFailureTimestamps = this.#unlockFailureTimestamps.filter(
+        (ts) => t - ts < UNLOCK_LOCKOUT_WINDOW_MS,
+      );
+      this.#unlockFailureTimestamps.push(t);
+      if (this.#unlockFailureTimestamps.length >= this.#maxUnlockFailures) {
+        this.#unlockLockedUntil = t + UNLOCK_LOCKOUT_DURATION_MS;
+        for (const kind of ['unlock', 'auto-unlock']) this.#dropStore.cancelByKind(kind);
+        try {
+          this.#audit?.record({
+            op: 'drop-unlock-lockout',
+            caller: drop.ownerId,
+            target: 'vault',
+            verdict: 'locked',
+            detail: `threshold=${this.#maxUnlockFailures}`,
+          });
+        } catch (err) {
+          // Best-effort security alert audit.
+          logMetadataOnly('core', 'drop-unlock-lockout-audit-failed', err);
+        }
+        this.emitNotice({
+          type: 'security-alert',
+          text: 'SECURITY ALERT: Repeated failed vault unlock attempts via drop; unlock drops locked for 15 minutes. Unlock via terminal angelia-secrets-admin unlock to reset.',
+        });
+      }
+      return {
+        ok: false,
+        invalidPassphrase: true,
+        status: 403,
+        json: { ok: false, error: 'invalid vault passphrase' },
+      };
+    }
+    return {
+      ok: false,
+      invalidPassphrase: false,
+      status: err?.status ?? 500,
+      json: { ok: false, error: err?.vaultMissing ? err.message : 'vault unlock failed due to storage or internal error' },
+    };
+  }
+
+  async #handleNonSetDrop(drop, { secretBuf }) {
+    if (drop.kind === 'auto-unlock') return this.#turnAutoUnlockOn(drop, secretBuf);
+    if (drop.kind === 'unlock') {
+      const lockout = this.#vaultPasswordLockout();
+      if (lockout) return lockout;
       try {
         await this.#unlockManager.unlock(secretBuf);
       } catch (err) {
-        const isAuthFail = this.#isUnlockAuthError(err);
-        this.#recordThrottledAudit('drop-unlock:failed', {
-          op: 'drop-unlock',
-          caller: drop.ownerId,
-          target: 'vault',
-          verdict: isAuthFail ? 'failed' : 'error',
-          detail: err?.message || String(err),
-        });
-        if (isAuthFail && err?.unverifiedBootstrap === true) {
-          const t = this.#now();
-          this.#bootstrapUnlockFailureTimestamps = this.#bootstrapUnlockFailureTimestamps.filter(
-            (ts) => t - ts < UNLOCK_LOCKOUT_WINDOW_MS,
-          );
-          this.#bootstrapUnlockFailureTimestamps.push(t);
-          if (this.#bootstrapUnlockFailureTimestamps.length >= this.#maxBootstrapUnlockFailures) {
-            this.#bootstrapUnlockLockedUntil = t + UNLOCK_LOCKOUT_DURATION_MS;
-            this.#dropStore.cancelByKind('unlock');
-            try {
-              this.#audit?.record({
-                op: 'drop-bootstrap-unlock-lockout',
-                caller: drop.ownerId,
-                target: 'vault-bootstrap',
-                verdict: 'locked',
-                detail: `threshold=${this.#maxBootstrapUnlockFailures}`,
-              });
-            } catch (err) {
-              // Best-effort security alert audit.
-              logMetadataOnly('core', 'drop-bootstrap-unlock-lockout-audit-failed', err);
-            }
-            this.emitNotice({
-              type: 'security-alert',
-              text: 'SECURITY ALERT: Repeated failed unlock attempts against unverified bootstrapped vault; unlock drops locked for 15 minutes. Run angelia-secrets-admin rebootstrap (or restart the broker after offline rebootstrap) to reset.',
-            });
-          }
-          return {
-            ok: false,
-            invalidPassphrase: true,
-            unverifiedBootstrap: true,
-            status: 403,
-            json: {
-              ok: false,
-              error:
-                'passphrase did not decrypt unverified bootstrapped vault; verify passphrase or run angelia-secrets-admin rebootstrap',
-              unverifiedBootstrap: true,
-            },
-          };
-        }
-        if (isAuthFail) {
-          const t = this.#now();
-          this.#unlockFailureTimestamps = this.#unlockFailureTimestamps.filter(
-            (ts) => t - ts < UNLOCK_LOCKOUT_WINDOW_MS,
-          );
-          this.#unlockFailureTimestamps.push(t);
-          if (this.#unlockFailureTimestamps.length >= this.#maxUnlockFailures) {
-            this.#unlockLockedUntil = t + UNLOCK_LOCKOUT_DURATION_MS;
-            this.#dropStore.cancelByKind('unlock');
-            try {
-              this.#audit?.record({
-                op: 'drop-unlock-lockout',
-                caller: drop.ownerId,
-                target: 'vault',
-                verdict: 'locked',
-                detail: `threshold=${this.#maxUnlockFailures}`,
-              });
-            } catch (err) {
-              // Best-effort security alert audit.
-              logMetadataOnly('core', 'drop-unlock-lockout-audit-failed', err);
-            }
-            this.emitNotice({
-              type: 'security-alert',
-              text: 'SECURITY ALERT: Repeated failed vault unlock attempts via drop; unlock drops locked for 15 minutes. Unlock via terminal angelia-secrets-admin unlock to reset.',
-            });
-          }
-          return {
-            ok: false,
-            invalidPassphrase: true,
-            status: 403,
-            json: { ok: false, error: 'invalid vault passphrase' },
-          };
-        }
-        return {
-          ok: false,
-          invalidPassphrase: false,
-          status: err?.status ?? 500,
-          json: { ok: false, error: err?.vaultMissing ? err.message : 'vault unlock failed due to storage or internal error' },
-        };
+        return this.#vaultPasswordFailed(drop, err);
       }
       this.#resetUnlockLockout();
       this.#recordPostMutationAudit({
@@ -4765,62 +4807,213 @@ export class BrokerCore {
     if (missing) {
       return { status: 400, json: { ok: false, error: `the level 2fa cannot work here: ${TWO_FACTOR_OFF[missing].en}. "every" asks you each time` } };
     }
-    const run = async () => {
-      let edited;
-      let nextPolicy;
-      try {
-        const { bytes } = readFileSafe(this.#policyPath, { maxBytes: 256 * 1024 });
-        const beforeText = bytes.toString('utf8');
-        // The file must hold exactly the policy now in force: an edit must never also switch on
-        // changes someone else staged in the file (Mode A: a same-user agent can write it).
-        let onDisk;
-        try {
-          onDisk = parseAndValidatePolicy(beforeText, this.#policyLoadOpts);
-        } catch {
-          onDisk = null;
-        }
-        if (!onDisk || JSON.stringify(onDisk) !== JSON.stringify(this.#policy)) {
-          throw new Error('the policy file differs from the loaded policy; review it and run reload-policy');
-        }
-        edited = applyPolicyEdit(beforeText, body);
-        if (edited.noop) return { status: 200, json: { ok: true, changed: edited.summary, summary: summarizePolicy(this.#policy) } };
-        nextPolicy = parseAndValidatePolicy(edited.text, this.#policyLoadOpts);
-        if (vaultCoreChanged(this.#policy.vault, nextPolicy.vault)) throw new Error('a policy edit may not change the vault settings');
-        assertPinsKept(this.#policy, nextPolicy, edited.removedAction ?? null);
-        const st = lstatSync(this.#policyPath);
-        const again = readFileSafe(this.#policyPath, { maxBytes: 256 * 1024 }).bytes.toString('utf8');
-        if (again !== beforeText) throw new Error('the policy file changed during the edit; try again');
-        const writeOpts = {
-          mode: st.mode & 0o777,
-          forbidGit: false,
-          workspaceDirs: this.#policyLoadOpts?.workspaceDirs ?? [],
-          rejectGroupOrWorldWritable: true,
-        };
-        writeFileAtomicSafe(`${this.#policyPath}.prev`, beforeText, writeOpts);
-        writeFileAtomicSafe(this.#policyPath, edited.text, {
-          mode: st.mode & 0o777,
-          forbidGit: false,
-          workspaceDirs: this.#policyLoadOpts?.workspaceDirs ?? [],
-          rejectGroupOrWorldWritable: true,
-        });
-        // The validated policy, not a fresh read of the file (it could be swapped after the rename).
-        this.#policy = nextPolicy;
-        // Any change of who may do what without asking starts every approval window again.
-        this.#windowGrants.clear();
-      } catch (err) {
-        const msg = err?.code === 'EACCES' || err?.code === 'EPERM'
-          ? 'the broker cannot write its policy file (Mode C: edit it as root, then reload-policy)'
-          : err?.message || 'policy edit failed';
-        this.#recordPostMutationAudit({ op: 'owner-policy', caller: body.ownerId, target: op, verdict: 'failed', detail: msg }, { nonCritical: true });
-        return { status: 400, json: { ok: false, error: msg } };
-      }
-      this.#recordPostMutationAudit({ op: 'owner-policy', caller: body.ownerId, target: op, verdict: 'ok', detail: edited.summary });
-      return { status: 200, json: { ok: true, changed: edited.summary, summary: summarizePolicy(this.#policy) } };
-    };
-    const prev = this.#policyEditTail;
-    const next = prev.then(run, run);
+    return this.#oneAtATime(() => {
+      const res = this.#writePolicyEdit({
+        caller: body.ownerId,
+        op,
+        prepare: () => this.#preparePolicyEdit((text) => applyPolicyEdit(text, body), (next, edited) => {
+          if (vaultCoreChanged(this.#policy.vault, next.vault)) throw new Error('a policy edit may not change the vault settings');
+          assertPinsKept(this.#policy, next, edited.removedAction ?? null);
+        }),
+      });
+      return res.ok
+        ? { status: 200, json: { ok: true, changed: res.summary, summary: summarizePolicy(this.#policy) } }
+        : { status: 400, json: { ok: false, error: res.error } };
+    });
+  }
+
+  /** Policy edits and changes of the auto-unlock wait for each other. */
+  #oneAtATime(run) {
+    const next = this.#policyEditTail.then(run, run);
     this.#policyEditTail = next.catch(() => {});
     return next;
+  }
+
+  /** The edited policy, checked by `check(nextPolicy, edited)`. Nothing is written. Throws when the edit is refused. */
+  #preparePolicyEdit(edit, check) {
+    if (!this.#policyPath) throw new Error('no policy file configured; edit the policy by hand');
+    const { bytes } = readFileSafe(this.#policyPath, { maxBytes: 256 * 1024 });
+    const beforeText = bytes.toString('utf8');
+    // The file must hold exactly the policy now in force: an edit must never also switch on
+    // changes someone else staged in the file (Mode A: a same-user agent can write it).
+    let onDisk;
+    try {
+      onDisk = parseAndValidatePolicy(beforeText, this.#policyLoadOpts);
+    } catch {
+      onDisk = null;
+    }
+    if (!onDisk || JSON.stringify(onDisk) !== JSON.stringify(this.#policy)) {
+      throw new Error('the policy file differs from the loaded policy; review it and run reload-policy');
+    }
+    const edited = edit(beforeText);
+    if (edited.noop) return { beforeText, edited, nextPolicy: this.#policy };
+    const nextPolicy = parseAndValidatePolicy(edited.text, this.#policyLoadOpts);
+    check(nextPolicy, edited);
+    return { beforeText, edited, nextPolicy };
+  }
+
+  /** @returns {{ ok: boolean, summary?: string, error?: string }} */
+  #writePolicyEdit({ caller, op, prepare }) {
+    let edited;
+    try {
+      const prepared = prepare();
+      edited = prepared.edited;
+      if (edited.noop) return { ok: true, summary: edited.summary };
+      const { beforeText, nextPolicy } = prepared;
+      const st = lstatSync(this.#policyPath);
+      const again = readFileSafe(this.#policyPath, { maxBytes: 256 * 1024 }).bytes.toString('utf8');
+      if (again !== beforeText) throw new Error('the policy file changed during the edit; try again');
+      const writeOpts = {
+        mode: st.mode & 0o777,
+        forbidGit: false,
+        workspaceDirs: this.#policyLoadOpts?.workspaceDirs ?? [],
+        rejectGroupOrWorldWritable: true,
+      };
+      writeFileAtomicSafe(`${this.#policyPath}.prev`, beforeText, writeOpts);
+      writeFileAtomicSafe(this.#policyPath, edited.text, writeOpts);
+      // The validated policy, not a fresh read of the file (it could be swapped after the rename).
+      this.#policy = nextPolicy;
+      // Any change of who may do what without asking starts every approval window again.
+      this.#windowGrants.clear();
+    } catch (err) {
+      const msg = err?.code === 'EACCES' || err?.code === 'EPERM'
+        ? 'the broker cannot write its policy file (Mode C: edit it as root, then reload-policy)'
+        : err?.message || 'policy edit failed';
+      this.#recordPostMutationAudit({ op: 'owner-policy', caller, target: op, verdict: 'failed', detail: msg }, { nonCritical: true });
+      return { ok: false, error: msg };
+    }
+    this.#recordPostMutationAudit({ op: 'owner-policy', caller, target: op, verdict: 'ok', detail: edited.summary });
+    return { ok: true, summary: edited.summary };
+  }
+
+  // ---- auto-unlock: the vault password in the login Keychain of a Mac ----
+
+  /** The item that the policy names, or null: auto-unlock is off. */
+  #policyKeychainItem() {
+    const v = this.#policy.vault;
+    return v?.keychain_service ? { service: v.keychain_service, account: v.keychain_account } : null;
+  }
+
+  #chatKeychainItem() {
+    return chatItem(this.#policy.vault.path);
+  }
+
+  #prepareKeychainEdit(item) {
+    return this.#preparePolicyEdit((text) => applyKeychainEdit(text, item), (next) => assertOnlyKeychainChanged(this.#policy, next, item));
+  }
+
+  /** The only way to a policy with other Keychain keys; a policy edit from the chat and a reload refuse them. */
+  #writeKeychainEdit(caller, item) {
+    return this.#writePolicyEdit({ caller, op: 'auto-unlock', prepare: () => this.#prepareKeychainEdit(item) });
+  }
+
+  async #autoUnlockState() {
+    const item = this.#policyKeychainItem();
+    return { on: item !== null, unlockMode: this.#unlockManager.mode, password: (await this.#keychain.has(item ?? this.#chatKeychainItem())).state };
+  }
+
+  /** First the password goes, then the policy. A stop between the two leaves a policy without its item: "off" again ends it. */
+  #turnAutoUnlockOff(caller) {
+    this.#dropStore.cancelByKind('auto-unlock');
+    return this.#oneAtATime(async () => {
+      const named = this.#policyKeychainItem();
+      const own = this.#chatKeychainItem();
+      let removed = false;
+      // The second one is there when a power cut stopped an "on" before the policy named it.
+      for (const item of named && !sameItem(named, own) ? [named, own] : [own]) {
+        const r = await this.#keychain.remove(item);
+        removed ||= r.seen;
+        if (r.gone) continue;
+        this.#recordPostMutationAudit({ op: 'auto-unlock-off', caller, target: 'vault', verdict: 'failed', detail: r.text });
+        return {
+          status: 409,
+          json: {
+            ok: false,
+            error: `${r.seen ? 'the vault password is still in your Keychain' : 'the vault password can still be in your Keychain'}: ${r.text}. Unlock the Mac and send /secret auto-unlock off again. Or delete it by hand: in the app Keychain Access, delete the item "${item.service}" (account "${item.account}"), then send the command again`,
+          },
+        };
+      }
+      const res = named ? this.#writeKeychainEdit(caller, null) : { ok: true };
+      this.#recordPostMutationAudit({ op: 'auto-unlock-off', caller, target: 'vault', verdict: res.ok ? 'ok' : 'failed', detail: res.ok ? (removed ? 'password deleted' : 'no password was there') : res.error });
+      if (!res.ok) {
+        return { status: 409, json: { ok: false, error: `the vault password is gone from your Keychain, but the policy still says "on": ${res.error}. Correct that, then send /secret auto-unlock off again` } };
+      }
+      this.#autoUnlock = null; // what the last start said is about the item that is gone
+      return { status: 200, json: { ok: true, on: false, changed: removed || named !== null, unlocked: this.#vault.isUnlocked() } };
+    });
+  }
+
+  /** The form of /secret auto-unlock on: check the password, store it, read it back, then the policy. */
+  #turnAutoUnlockOn(drop, password) {
+    const refuse = (error, status = 409) => {
+      this.#recordPostMutationAudit({ op: 'auto-unlock-on', caller: drop.ownerId, target: 'vault', verdict: 'failed', detail: error });
+      return { ok: false, status, json: { ok: false, error } };
+    };
+    return this.#oneAtATime(async () => {
+      const lockout = this.#vaultPasswordLockout();
+      if (lockout) return lockout;
+      // Its own read-only copy: the vault that is in use stays as it is, open or locked.
+      let probe;
+      try {
+        probe = createVaultFromPolicy({ vault: { ...this.#policy.vault, read_only: true } }, { workspaceDirs: this.#workspaceDirs });
+        await probe.open(password);
+      } catch (err) {
+        return this.#vaultPasswordFailed(drop, err);
+      } finally {
+        probe?.lock();
+      }
+      this.#resetUnlockLockout();
+
+      const named = this.#policyKeychainItem();
+      const item = named ?? this.#chatKeychainItem();
+      const problem = storeProblem(item, password);
+      if (problem) return refuse(`auto-unlock cannot be turned on: ${problem}. Nothing was changed`, 400);
+      try {
+        this.#prepareKeychainEdit(item);
+      } catch (err) {
+        return refuse(`the policy cannot be changed: ${err?.message}. Nothing was changed`);
+      }
+      const before = await this.#keychain.read(item);
+      try {
+        if (before.state === 'unknown') return refuse(`${before.text}. Nothing was changed`);
+        const stored = before.candidates.some((c) => c.equals(password));
+        if (drop.inactive) return { ok: false, status: 410, json: { ok: false, error: 'this link was cancelled. Nothing was changed' } };
+        // From here a cancel comes too late (drops.mjs).
+        drop.submitting = true;
+        if (!stored) {
+          const cleared = before.state === 'found' ? await this.#keychain.remove(item) : { gone: true, text: '' };
+          if (!cleared.gone) return refuse(`the old password in your Keychain cannot be replaced: ${cleared.text}`);
+          const r = await this.#keychain.store(item, password);
+          if (!r.ok) return refuse(`${r.text}. ${await this.#putKeychainBack(item, before)}`);
+        }
+        if (!named) {
+          const res = this.#writeKeychainEdit(drop.ownerId, item);
+          if (!res.ok) return refuse(`the policy could not be changed: ${res.error}. ${await this.#putKeychainBack(item, before)}`);
+        }
+      } finally {
+        for (const c of before.candidates) zeroBuffer(c);
+      }
+      this.#autoUnlock = null;
+      this.#recordPostMutationAudit({ op: 'auto-unlock-on', caller: drop.ownerId, target: 'vault', verdict: 'ok', detail: `transport=${drop.transport}` });
+      this.emitNotice({
+        type: 'auto-unlock',
+        text: `Auto-unlock is on: the vault opens by itself after a restart.${this.#vault.isUnlocked() ? '' : ' It is locked now; /secret unlock opens it.'} To turn it off: /secret auto-unlock off.`,
+      });
+      return { ok: true, status: 200, json: { ok: true, status: 'auto-unlock is on' } };
+    });
+  }
+
+  /** The Keychain as it was before a failed "on", and that in words. */
+  async #putKeychainBack(item, before) {
+    const gone = await this.#keychain.remove(item);
+    if (!gone.gone) {
+      const text = `The vault password can still be in your Keychain (${gone.text}): send /secret auto-unlock off`;
+      this.emitNotice({ type: 'auto-unlock', text: `Auto-unlock was not turned on. ${text}.` });
+      return text;
+    }
+    if (before.state !== 'found' || before.candidates.length === 0) return 'Nothing was changed';
+    const back = await this.#keychain.store(item, before.candidates[0]);
+    return back.ok ? 'Nothing was changed' : 'The old password in your Keychain is gone too: send /secret auto-unlock on again';
   }
 
   #notifyIntent(intent) {

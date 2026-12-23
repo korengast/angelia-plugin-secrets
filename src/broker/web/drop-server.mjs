@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readJsonBody, sendHtmlBody, sendJsonBody } from '../../shared/http-transport.mjs';
-import { decryptDropSubmission } from '../drops.mjs';
+import { decryptDropSubmission, isVaultPasswordKind } from '../drops.mjs';
 import { zeroBuffer } from '../storage/vault.mjs';
 import { renderDropPageHtml } from './drop-page.mjs';
 import { logMetadataOnly } from '../security/fs-safe.mjs';
@@ -690,7 +690,7 @@ export class DropServer {
           );
         }
 
-        if (drop.kind === 'unlock') {
+        if (isVaultPasswordKind(drop.kind)) {
           let submitRes;
           try {
             if (drop.transport === 'tailscale' && typeof this.#tunnelManager?.verifyNotFunneled === 'function') {
@@ -699,7 +699,7 @@ export class DropServer {
               } catch (funnelErr) {
                 this.#dropStore.abortConsume(drop);
                 this.#emitThrottledAudit('drop-unlock:funnel-refused', {
-                  op: 'drop-unlock',
+                  op: `drop-${drop.kind}`,
                   caller: 'drop-web',
                   target: 'vault',
                   verdict: 'denied',
@@ -739,7 +739,7 @@ export class DropServer {
                     caller: 'drop-web',
                     target: drop.target,
                     verdict: 'burned',
-                    detail: `unlock burned after ${failRes.failures} invalid attempts`,
+                    detail: `${drop.kind} burned after ${failRes.failures} invalid attempts`,
                   },
                   { nonCritical: true },
                 );

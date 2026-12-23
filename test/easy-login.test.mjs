@@ -191,7 +191,10 @@ async function startPlugin(t, run) {
     registerChatCommand: (c) => { command = c; },
     registerApiRoute: () => {}, registerConfigChecker: () => {}, registerTurnHook: () => {},
     registerStatusProvider: (fn) => { status = fn; },
-  }, { platform: 'darwin', runSecurity: async (...a) => { h.calls += 1; return run(...a); } });
+  }, { platform: 'darwin', runSecurity: async (...a) => {
+    if (a[0].includes('-w')) h.calls += 1; // reads of the password; /secret status only looks if the item is there
+    return run(...a);
+  } });
   h.secret = async (args) => {
     await command.run({
       args, isOwner: true, cfg, key: `whatsapp:${owner}`, profile: 'ops',

@@ -212,6 +212,34 @@ export function applyPolicyEdit(rawText, edit) {
   return { text: serializePolicyDoc(doc), summary, removedAction };
 }
 
+const KEYCHAIN_KEYS = ['keychain_service', 'keychain_account', 'keychain_readable_by_same_user'];
+
+const keychainFields = (item) => (item ? { keychain_service: item.service, keychain_account: item.account, keychain_readable_by_same_user: true } : {});
+
+/**
+ * The policy text with this Keychain item, or with none (null). Not an op of applyPolicyEdit, so no request can name it:
+ * only the broker's own auto-unlock step calls it.
+ * @param {string} rawText @param {{ service: string, account: string } | null} item
+ */
+export function applyKeychainEdit(rawText, item) {
+  /** @type {any} */
+  const doc = parseYamlLite(rawText);
+  if (!doc?.vault || typeof doc.vault !== 'object' || Array.isArray(doc.vault)) throw new Error('policy vault is not a mapping');
+  for (const k of KEYCHAIN_KEYS) delete doc.vault[k];
+  Object.assign(doc.vault, keychainFields(item));
+  return { text: serializePolicyDoc(doc), summary: `auto-unlock ${item ? 'on' : 'off'}`, removedAction: null };
+}
+
+/** Throws unless `next` is `cur` with exactly this Keychain item (or none), and nothing else changed. */
+export function assertOnlyKeychainChanged(cur, next, item) {
+  const vault = { ...cur.vault };
+  for (const k of KEYCHAIN_KEYS) delete vault[k];
+  const plain = (v) => JSON.parse(JSON.stringify(v));
+  if (!isDeepStrictEqual(plain({ ...cur, vault: { ...vault, ...keychainFields(item) } }), plain(next))) {
+    throw new Error('this edit may change only the Keychain item of the vault');
+  }
+}
+
 /** Throws unless an edit kept every pin and every section it may not touch. */
 export function assertPinsKept(cur, next, removedAction) {
   for (const name of Object.keys(next.actions)) {

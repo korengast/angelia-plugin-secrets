@@ -91,7 +91,8 @@ const usernameInput = document.getElementById('username-input');
 const urlInput = document.getElementById('url-input');
 const otpInput = document.getElementById('otp-input');
 
-const isUnlock = dropKind === 'unlock';
+const isAutoUnlock = dropKind === 'auto-unlock';
+const isUnlock = dropKind === 'unlock' || isAutoUnlock;
 const isSet = dropKind === 'set';
 const isLogin = isSet && dropForm === 'login';
 
@@ -99,8 +100,10 @@ if (!serverPubB64u || !submitTokenB64u || !dropKind || !dropTarget) {
   statusEl.textContent = 'Missing encryption fragment in link. Re-open the complete link from your DM or terminal.';
   submitBtn.disabled = true;
 } else if (isUnlock) {
-  titleEl.textContent = 'Unlock Secrets Vault';
-  subtitleEl.textContent = 'Encrypted in your browser; the URL fragment never leaves this device.';
+  titleEl.textContent = isAutoUnlock ? 'Turn On Auto-Unlock' : 'Unlock Secrets Vault';
+  subtitleEl.textContent = isAutoUnlock
+    ? 'This stores the vault password in the Keychain of your Mac, so the vault opens by itself after a restart. Every program of your Mac user can then read it.'
+    : 'Encrypted in your browser; the URL fragment never leaves this device.';
   secretLabelEl.textContent = 'Vault passphrase';
   secretLabelEl.setAttribute('for', 'passphrase-input');
   secretTextarea.classList.add('hidden');

@@ -28,6 +28,7 @@ import { approvalChatProblem, assertLocalModeAllowed, checkSecretsConfig, findSc
 import { BrokerPollBackoff, DROP_LINK_WARNING, DropLinkRegistry, cleanErrorText } from './drop-guard.mjs';
 import { publicSuffixProblem } from '../broker/entry-select.mjs';
 import { autoUnlockFromKeychain } from './keychain-unlock.mjs';
+import { createKeychain } from '../shared/keychain.mjs';
 import { feedClaudeLoginCode, runGhLoginWithToken, verifyTmuxPaneExists } from './claude-login.mjs';
 import { effectiveOwners, isInstanceOwnerDm, ownerIdFromInbound } from './owner-gate.mjs';
 import { parsePolicyCommand, weakDefaultNote } from './policy-command.mjs';
@@ -45,6 +46,22 @@ const MAX_PLUGIN_WAIT_MS = 20_000;
 const SWIPE_CORE_LIMIT_MS = 25_000;
 const SWIPE_ANSWER_MS = 20_000;
 const AUTO_UNLOCK_START_WAIT_MS = 3_000;
+
+const AUTO_UNLOCK_WARNING = 'Warning: with auto-unlock on, every program of your Mac user can read the vault password, and with it the whole vault. That includes the shell commands of your agents.';
+const AUTO_UNLOCK_MAC_ONLY = 'Auto-unlock is only for a Mac. A server opens its vault by itself when its policy says "unlock: unattended" (the server setup does that); with "unlock: sealed", send /secret unlock after each restart.';
+
+/** On or off, in one line. */
+function autoUnlockLine({ on, password, unlockMode }) {
+  if (unlockMode !== 'sealed') return 'Auto-unlock: not needed, this vault opens with its key file.';
+  if (on) {
+    return password === 'missing'
+      ? 'Auto-unlock: on, but the password is not in your Keychain, so the vault stays locked after a restart. Send /secret auto-unlock on to store it again, or off.'
+      : 'Auto-unlock: on, the vault opens by itself after a restart.';
+  }
+  return password === 'found'
+    ? 'Auto-unlock: off, but the vault password is still in your Keychain. Send /secret auto-unlock off to delete it.'
+    : 'Auto-unlock: off, you send /secret unlock after each restart.';
+}
 
 function routeKey(r) {
   return r.thread ? `${r.platform}:${r.chat}:${r.thread}` : `${r.platform}:${r.chat}`;
@@ -226,6 +243,8 @@ function registerImpl(api, testOverrides) {
 
   const pluginCfg = api.config ?? {};
   const mode = pluginCfg.mode ?? 'broker';
+  // Auto-unlock keeps the vault password in the login Keychain: only where this daemon opens the vault itself, on a Mac.
+  const canAutoUnlock = mode === 'local' && (testOverrides?.platform ?? process.platform) === 'darwin';
   let client = null;
   let localBroker = null;
   let localVault = null;
@@ -615,6 +634,7 @@ function registerImpl(api, testOverrides) {
       // In-process broker: the turn-origin answer comes straight from this daemon.
       originAsk: (req) => answerOriginRequest(req, { socketPath: originSocketPath() }),
       enforceDistinctRunnerUid: false,
+      keychain: canAutoUnlock ? createKeychain(testOverrides?.runSecurity ? { run: testOverrides.runSecurity } : {}) : null,
       allowSameUidFallback: true,
       onNotice: (notice) => {
         void sendNoticeToOwner(notice);
@@ -634,7 +654,7 @@ function registerImpl(api, testOverrides) {
 
   /** The one automatic unlock per start (owner opt-in in the policy). Never rejects. */
   function startAutoUnlock() {
-    const v = localPolicy?.vault;
+    const v = localBroker?.policy.vault; // the one in force: /secret auto-unlock changes it
     if (!v?.keychain_service || v.keychain_readable_by_same_user !== true) return Promise.resolve();
     autoUnlockPromise ??= autoUnlockFromKeychain({
       vault: localVault,
@@ -1063,7 +1083,7 @@ function registerImpl(api, testOverrides) {
 
   api.registerChatCommand({
     name: 'secret',
-    args: '<status|list|approve|deny|lock|delete|set|once|unlock|sync|cancel|policy|pages>',
+    args: '<status|list|approve|deny|lock|delete|set|once|unlock|auto-unlock|sync|cancel|policy|pages>',
     description: 'Manage broker secrets and approvals (instance-owner DMs only)',
     ownerOnly: true,
     timeoutMs: 25_000,
@@ -1086,6 +1106,10 @@ function registerImpl(api, testOverrides) {
       const ownerId = ownerIdFromInbound(ctx.inbound);
 
       try {
+        if (sub === 'auto-unlock' && !canAutoUnlock) {
+          await ctx.reply(AUTO_UNLOCK_MAC_ONLY);
+          return;
+        }
         const brokerClient = await ensureClient();
         // Any answer from the broker while the poll backs off: poll now (queued notices).
         const c = {
@@ -1112,6 +1136,10 @@ function registerImpl(api, testOverrides) {
           ];
           if (!res.json.unlocked && res.json.autoUnlock?.ok === false) {
             lines.push(`Automatic unlock at start failed: ${cleanErrorText(String(res.json.autoUnlock.text))}. Send /secret unlock.`);
+          }
+          if (canAutoUnlock) {
+            const auto = await c.request('POST', '/owner/auto-unlock', { ownerId, op: 'status' });
+            if (auto.json?.ok) lines.push(autoUnlockLine(auto.json));
           }
           let ownerRes = null;
           try {
@@ -1383,6 +1411,54 @@ function registerImpl(api, testOverrides) {
           return;
         }
 
+        if (sub === 'auto-unlock') {
+          // Owner DM only (checked above). No agent route turns it on or off, and "on" stores nothing before the
+          // vault password comes in through the form.
+          const usage = 'Usage: /secret auto-unlock [on [via:localhost|tailscale] [ttl:<seconds>] | off]';
+          const word = tokens[1]?.toLowerCase();
+          if (word === undefined || (word === 'off' && tokens.length === 2)) {
+            const res = await c.request('POST', '/owner/auto-unlock', { ownerId, op: word ?? 'status' });
+            if (!res.json?.ok) {
+              await ctx.reply(`Auto-unlock ${word === 'off' ? 'is not turned off' : 'failed'}: ${res.json?.error || res.status}.`);
+              return;
+            }
+            if (word === undefined) {
+              await ctx.reply(autoUnlockLine(res.json));
+              return;
+            }
+            await ctx.reply(res.json.changed
+              ? `Auto-unlock is off. The vault password is no longer in your Keychain, so send /secret unlock after each restart. The vault stays ${res.json.unlocked ? 'open' : 'locked'} now.`
+              : 'Auto-unlock is off already, and its password is not in your Keychain.');
+            return;
+          }
+          let opts;
+          try {
+            opts = parseDropOptions(tokens.slice(2));
+          } catch (optErr) {
+            await ctx.reply(optErr.message);
+            return;
+          }
+          if (word !== 'on' || opts.positional.length > 0 || opts.passthroughArgs.length > 0 || opts.approvalId) {
+            await ctx.reply(usage);
+            return;
+          }
+          const res = await c.request('POST', '/owner/drop/create', {
+            ownerId,
+            kind: 'auto-unlock',
+            ...(opts.transport ? { transport: opts.transport } : {}),
+            ...(opts.ttlSeconds !== undefined ? { ttlSeconds: opts.ttlSeconds } : {}),
+          });
+          if (!res.json?.ok) {
+            await ctx.reply(`Auto-unlock is not turned on: ${res.json?.error || res.status}`);
+            return;
+          }
+          trackDropLink(res.json, ctx.key, ownerId);
+          await ctx.reply(
+            `${AUTO_UNLOCK_WARNING}\nTo turn it on, type the vault password in this one-time form (via ${res.json.transport}, id: ${res.json.id}, expires ${new Date(res.json.expiresAt).toISOString()}):\n${res.json.url}\n${DROP_LINK_WARNING}`,
+          );
+          return;
+        }
+
         if (sub === 'once') {
           let opts;
           try {
@@ -1564,7 +1640,7 @@ function registerImpl(api, testOverrides) {
           return;
         }
 
-        await ctx.reply('Usage: /secret <status|list|set|once|unlock|sync|approve <code> [n]|deny <code>|lock|delete <name>|cancel <id|all>|policy ...|pages [forget <id|all>]>');
+        await ctx.reply('Usage: /secret <status|list|set|once|unlock|auto-unlock [on|off]|sync|approve <code> [n]|deny <code>|lock|delete <name>|cancel <id|all>|policy ...|pages [forget <id|all>]>');
       } catch (err) {
         api.log?.(`chat /secret error: ${err?.message || String(err)}`);
         await ctx.reply('Secrets broker is unreachable; check broker status or logs.');

@@ -26,7 +26,9 @@ export const DROP_PROTOCOL_INFO_PREFIX = 'angelia-secrets-drop-v1:';
 const RECENT_INACTIVE_TTL_MS = 60 * 60_000;
 const MAX_RECENT_INACTIVE = 256;
 
-const DROP_KINDS = new Set(['set', 'unlock', 'once']);
+const DROP_KINDS = new Set(['set', 'unlock', 'auto-unlock', 'once']);
+/** Forms that ask for the vault password. */
+export const isVaultPasswordKind = (kind) => kind === 'unlock' || kind === 'auto-unlock';
 const DROP_TRANSPORTS = new Set(['localhost', 'tailscale', 'cloudflared']);
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 const hexIdRe = /^[0-9a-f]{16}$/;
@@ -596,7 +598,7 @@ export class DropStore {
       err.status = 400;
       throw err;
     }
-    if (kind === 'unlock' && transport === 'cloudflared') {
+    if (isVaultPasswordKind(kind) && transport === 'cloudflared') {
       const err = new Error('vault unlock drops are forbidden over cloudflared (H8); use tailscale or localhost');
       err.status = 403;
       throw err;

@@ -4,7 +4,11 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { BrokerCore } from '../src/broker/core.mjs';
+import { encryptDropSubmission } from '../src/broker/drops.mjs';
 import { loadPolicy } from '../src/broker/policy.mjs';
+import { UnlockManager } from '../src/broker/storage/unlock.mjs';
+import { createKeychain, runSecurity } from '../src/shared/keychain.mjs';
 import { KdbxVault } from '../src/broker/storage/kdbx.mjs';
 import { parseYamlLite } from '../src/broker/yaml-lite.mjs';
 import { serializePolicyDoc } from '../src/broker/policy-edit.mjs';
@@ -12,7 +16,7 @@ import { runSetup } from '../src/setup/index.mjs';
 import { swipeProblem } from '../src/plugin/checks.mjs';
 import { loadAngelia } from '../src/setup/table-tool.mjs';
 import { fakeTailscale, opens, PHONE } from './helpers/fake-tailscale.mjs';
-import { makeTempDir } from './helpers/index.mjs';
+import { makeTempDir, parseDropUrl } from './helpers/index.mjs';
 import { TABLE, bad, fakeSecurity, makeAngelia, ok, recorded, scripted, snapshot } from './helpers/setup-home.mjs';
 
 const PASS = 'Fake Master "Pass" \\ é 77';
@@ -288,6 +292,65 @@ test('Mac: a vault with logins stays on --undo, with its password', async (t) =>
   assert.equal(again.code, 0, again.text);
   assert.match(again.text, /send \/restart in your chat/);
   assert.equal(loadPolicy(m.policy, { enforceOwnership: false }).vault.keychain_service, undefined, '"no" to the automatic unlock works');
+});
+
+/** What /secret auto-unlock does in the chat, on the files that the setup made. */
+async function autoUnlock(m, word) {
+  const policyLoadOpts = { enforceOwnership: false };
+  const policy = loadPolicy(m.policy, policyLoadOpts);
+  const vault = new KdbxVault(policy.vault.path, {});
+  const b = new BrokerCore({
+    policy, policyPath: m.policy, policyLoadOpts, vault, unlockManager: new UnlockManager({ vault, mode: 'sealed' }), stagingRoot: join(m.home, 'staging'),
+    enforceRootOwnership: false, requireChatAuth: false, allowInsecureDaemonRoutes: true,
+    keychain: createKeychain({ run: (args, opts) => runSecurity(args, { ...opts, bin: join(m.home, 'tools/security'), timeoutMs: 20_000 }) }),
+  });
+  const ownerId = 'whatsapp:15550100001';
+  try {
+    if (word === 'off') return assert.equal((await b.handleAgentRequest('POST', '/owner/auto-unlock', { ownerId, op: 'off' })).status, 200);
+    const u = parseDropUrl((await b.handleAgentRequest('POST', '/owner/drop/create', { ownerId, kind: 'auto-unlock', transport: 'localhost' })).json.url);
+    const r = await fetch(`${u.baseUrl}/d/${u.dropId}/submit`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(await encryptDropSubmission({ ...u, secret: PASS })) });
+    assert.equal(r.status, 200, await r.text());
+  } finally {
+    await b.shutdown();
+  }
+}
+
+test('Mac: --undo and an update after /secret auto-unlock was turned off or on in the chat', async (t) => {
+  const stored = (m) => Object.keys(existsSync(join(m.home, 'keychain.json')) ? JSON.parse(readFileSync(join(m.home, 'keychain.json'), 'utf8')) : {});
+  for (const [auto, words] of /** @type {[string, string[]][]} */ ([['y', ['off']], ['y', ['off', 'on']], ['n', ['on']], ['n', ['on', 'off']]])) {
+    const what = `setup ${auto}, then ${words.join(', ')}`;
+    const isOn = words.at(-1) === 'on';
+    for (const used of [false, true]) {
+      const m = await mac(t);
+      assert.equal((await m.go(answers(m, { auto }))).code, 0, what);
+      for (const w of words) await autoUnlock(m, w);
+      assert.equal(stored(m).length, isOn ? 1 : 0, what);
+
+      // An update keeps what the owner chose.
+      m.setStatus(1);
+      writeFileSync(join(m.state, 'plugins/secrets/index.mjs'), '// old\n');
+      await m.angelia('accept');
+      const up = await m.go([['Go?', ''], ['Restart Angelia now?', '']]);
+      assert.equal(up.code, 0, up.text);
+      assert.equal(up.text.includes('and the vault is open'), isOn, up.text);
+      assert.equal(Boolean(loadPolicy(m.policy, { enforceOwnership: false }).vault.keychain_service), isOn, what);
+      const u1 = await m.go([['Take the setup of', 'y']], ['--undo']);
+      assert.equal(u1.code, 0, u1.text);
+      assert.equal(stored(m).length, isOn ? 1 : 0, `${what}: the undo of an update leaves it`);
+
+      if (used) {
+        const v = new KdbxVault(join(m.state, 'secrets/vault/vault.kdbx'), {});
+        await v.open(PASS);
+        await v.set('Example', 'pw');
+        v.lock();
+      }
+      const u2 = await m.go([['Take the setup of', 'y']], ['--undo']);
+      assert.equal(u2.code, 0, u2.text);
+      assert.equal(readFileSync(m.tablePath, 'utf8'), TABLE);
+      assert.equal(stored(m).length, isOn && used ? 1 : 0, `${what}, used ${used}`);
+      assert.equal(/stays in your Keychain/.test(u2.text), isOn && used, `${what}, used ${used}\n${u2.text}`);
+    }
+  }
 });
 
 test('Mac: an existing KeePass file is opened read-only, where it is, and never changed', async (t) => {

@@ -153,12 +153,12 @@ const one = (a) => {
     if (a.includes('-w')) { const b = Buffer.from(items[key], 'hex'); process.stdout.write((b.every((c) => c > 31 && c < 127) ? b.toString() : items[key]) + '\\n'); }
     return 0;
   }
-  if (a[0] === 'add-generic-password') { items[key] = get('-X'); save(); return 0; }
+  if (a[0] === 'add-generic-password') { if (items[key]) return 45; items[key] = get('-X'); save(); return 0; }
   if (a[0] === 'delete-generic-password') { if (!items[key]) return 44; delete items[key]; save(); return 0; }
   return 2;
 };
 const args = process.argv.slice(2);
-process.exitCode = args[0] === '-i' ? one(fs.readFileSync(0, 'utf8').trim().split(' ')) : one(args);
+process.exitCode = args[0] === '-i' ? one([...fs.readFileSync(0, 'utf8').trim().matchAll(/"([^"]*)"|(\\S+)/g)].map((m) => m[1] ?? m[2])) : one(args);
 `, 0o755);
   return path;
 }
