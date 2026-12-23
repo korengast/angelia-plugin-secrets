@@ -37,16 +37,25 @@ export function openOnMac(facts) {
     .some((backend) => !boxed({ ...p, backend }))).map((p) => p.name);
 }
 
+/** Why an agent of this profile counts as one without a sandbox, for a list of names. */
+export const whyOpen = (p) => (p.sandbox === true && p.backend === 'claude-code' ? 'it has a sandbox, but its commands run without a question' : 'no sandbox');
+
 /**
- * The owner ids for the chosen chat. WhatsApp can name one person by a number or by a @lid id: when the table
- * has exactly one WhatsApp owner and one of the two is a @lid, both are this person. The ids are written without
- * "@lid": Angelia gives the plugin a sender without it, so an owner written with it would never match.
+ * The owner ids for the chosen chat. WhatsApp names one person by a number or by a @lid id, and nobody but the owner
+ * knows which belong together. When the table has exactly one WhatsApp owner, of the other kind, it is this person.
+ * Any other owner that could be the second id of this person is in `perhaps`: ask, never guess, since an owner can say
+ * yes to logins. The ids are written without "@lid": Angelia gives the plugin a sender without it.
+ * @returns {{ owners: string[], perhaps: string[] }}
  */
 export function ownersFor(chat, facts) {
   const raw = [...facts.owners, ...facts.originOwners].filter((o) => o.startsWith(`${chat.platform}:`));
-  const others = [...new Set(raw.map(bareId))];
-  const isOther = others.length === 1 && others[0] !== chat.id;
-  return isOther && chat.chat.endsWith('@lid') !== raw[0].endsWith('@lid') ? [chat.id, others[0]] : [chat.id];
+  const listed = [...new Set(raw.map(bareId))];
+  const others = listed.filter((id) => id !== chat.id);
+  if (chat.platform !== 'whatsapp') return { owners: [chat.id], perhaps: [] };
+  const isLid = (id) => raw.includes(`${id}@lid`);
+  // Each person has one number and one @lid.
+  const perhaps = others.filter((id) => chat.chat.endsWith('@lid') !== isLid(id));
+  return perhaps.length === 1 && listed.length === 1 ? { owners: [chat.id, perhaps[0]], perhaps: [] } : { owners: [chat.id], perhaps };
 }
 
 /**

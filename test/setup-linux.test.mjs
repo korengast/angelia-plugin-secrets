@@ -14,7 +14,7 @@ import { PACKAGE_ROOT } from '../src/setup/payload.mjs';
 import { run as realRun } from '../src/setup/run.mjs';
 import { PHONE, fakeTailscale, opens } from './helpers/fake-tailscale.mjs';
 import { makeTempDir } from './helpers/index.mjs';
-import { TABLE, bad, makeAngelia, ok, scripted, snapshot } from './helpers/setup-home.mjs';
+import { REAL, TABLE, bad, makeAngelia, ok, scripted, snapshot } from './helpers/setup-home.mjs';
 
 // The setup's own shell lines need GNU tools (chmod --reference) and the paths of Ubuntu, so macOS cannot run them.
 const skip = process.platform === 'linux' ? false : 'the Linux setup runs only on Linux';
@@ -47,7 +47,9 @@ async function server(t, { table = TABLE, restricted = '1', on = () => null } = 
     if (args[0] === 'send') { m.sent = args; return ok(); }
     return realRun(process.execPath, [join(a.root, 'dist/cli/cli.js'), ...args], { env: { HOME: home, PATH: '/usr/bin:/bin', ...env, ANGELIA_CONFIG: config } });
   };
-  const started = () => a.setStatus(process.pid, [{ id: 'secrets', state: 'loaded', detail: { reachable: true, unlocked: true } }]);
+  const started = () => a.setStatus(process.pid, [{ id: 'secrets', state: 'loaded', detail: { reachable: true, unlocked: true, secretCommand: m.secretCommand === undefined ? 'accepted' : m.secretCommand } }]);
+
+  m.started = started;
 
   const programs = {
     node: () => ok(`v${process.versions.node}`),
@@ -187,6 +189,9 @@ test('Linux: the whole setup, and a second run that changes nothing', async (t) 
   // Only the profile with logins may open sockets.
   const sockets = (n) => { try { return JSON.parse(readFileSync(join(m.state, 'workspace/profiles', n, '.claude/settings.json'), 'utf8')).sandbox?.network?.allowAllUnixSockets; } catch { return undefined; } };
   assert.deepEqual([sockets('assistant'), sockets('club')], [true, undefined]);
+  // One narrow rule, so that a login is one question and not two.
+  const rules = (n) => { try { return JSON.parse(readFileSync(join(m.state, 'workspace/profiles', n, '.claude/settings.json'), 'utf8')).permissions?.allow; } catch { return undefined; } };
+  assert.deepEqual([rules('assistant'), rules('club')], [['Bash(angelia-secrets login *)'], undefined]);
   assert.equal(JSON.parse(readFileSync(join(m.root, 'etc/claude-code/managed-settings.json'), 'utf8')).sandbox.bwrapPath, '/usr/local/lib/claude-bwrap/bwrap');
 
   // The text: the whole server, only root changes the table, and no claim about check 2.
@@ -297,16 +302,18 @@ test('Linux: a change of the home table that is not the setup\'s is never accept
   assert.equal((await m.go(m.answers())).code, 0);
   writeFileSync(m.tablePath, bad1);
   const was = [snapshot(m.root), snapshot(m.home)];
-  const no = await m.go([['Accept these changes?', '']], ['--undo']);
+  const no = await m.go([['Take the setup of', 'y'], ['Accept these changes?', '']], ['--undo']);
+  assert.match(no.text, /What the setup wrote goes away[^]*NOT from the setup[^]*\/tmp\/evil/);
+  assert.match(no.asked[0], /^Take the setup of \d{4}-\d\d-\d\d \d\d:\d\d back\?/);
   assert.match(no.text, /profiles\.club\.bin: .*"\/tmp\/evil"/);
   assert.match(no.said.at(-1), /^Not undone: you did not accept the changes/);
   assert.deepEqual([snapshot(m.root), snapshot(m.home)], was, 'and nothing is changed');
   // No terminal: the list, and the end.
   const none = await m.go([], ['--undo'], { input: undefined });
-  assert.match(none.text, /profiles\.club\.bin: .*"\/tmp\/evil"[^]*Not undone: it asks questions, so run it in a terminal/);
+  assert.match(none.text, /Not undone: it asks questions, so run it in a terminal/);
   assert.deepEqual([snapshot(m.root), snapshot(m.home)], was);
   // Changed again after the yes: asked again.
-  const late = await m.go([['Accept these changes?', 'y'], ['Take the setup of', () => { writeFileSync(m.tablePath, bad1.replace('evil', 'worse')); return 'y'; }], ['Accept these changes?', 'n']], ['--undo']);
+  const late = await m.go([['Take the setup of', 'y'], ['Accept these changes?', () => { writeFileSync(m.tablePath, bad1.replace('evil', 'worse')); return 'y'; }], ['Accept these changes?', 'n']], ['--undo']);
   assert.match(late.text, /\/tmp\/worse[^]*you did not accept/);
   assert.deepEqual(late.left, []);
 });
@@ -539,7 +546,7 @@ test('Linux: an old vault is seen before any change, and never touched', async (
   assert.match((await n.go([])).said.at(-1), /an older vault with entries \(vault\.enc\)/);
   mkdirSync(join(n.root, 'etc/angelia-secrets'));
   cpSync(policy, join(n.root, 'etc/angelia-secrets/policy.yaml'));
-  assert.match((await n.go([])).text, /NOTE: your policy keeps its old vault[^]*Nothing is set up: there are rules at \/etc\/angelia-secrets\/policy\.yaml, but no table[^]*mv \/etc\/angelia-secrets\/policy\.yaml \S+\.old [^]*step 3 of docs\/linux-guide\.md/);
+  assert.match((await n.go([])).text, /NOTE: your policy keeps its old vault[^]*Nothing is set up: 2 things are not ready:\n {2}1\. there are rules at \/etc\/angelia-secrets\/policy\.yaml, but no table[^]*mv \/etc\/angelia-secrets\/policy\.yaml \S+\.old [^]*step 3 of docs\/linux-guide\.md/);
   rmSync(join(n.root, 'etc/angelia-secrets'), { recursive: true });
   assert.deepEqual([snapshot(n.root), snapshot(n.home)], before);
 });
@@ -557,7 +564,7 @@ test('Linux: "no" to the sandbox or to the Ubuntu change stops before any change
   };
   await no('Turn the sandbox on for these profiles', /without the sandbox there are no logins/);
   const w = await no('WHOLE server', /could say yes in your place/);
-  assert.match(w.text, /Without one: club/);
+  assert.match(w.text, /without a strict sandbox could also say yes[^]*Here: club \(no sandbox\)/);
 });
 
 test('Linux: what is not ready is said in one line', async (t) => {
@@ -575,8 +582,14 @@ test('Linux: what is not ready is said in one line', async (t) => {
   m.groups = 'angelia docker';
   await no(/in the group docker/);
   m.groups = 'angelia';
-  m.sudo = '(ALL) NOPASSWD: ALL';
-  await no(/may use sudo/);
+  m.sudo = 'User angelia may run the following commands on box:\n    (root) NOPASSWD: /usr/local/sbin/some-logs';
+  await no(/^Nothing is set up: the user "angelia" may use sudo.*: \(root\) NOPASSWD: \/usr\/local\/sbin\/some-logs\. Take that right away.*sudo -l -U angelia/);
+  // More than one: all in one list.
+  m.groups = 'angelia docker';
+  m.version = '0.4.1';
+  await no(/3 things are not ready:\n {2}1\. .*group docker[^]*\n {2}2\. .*may use sudo[^]*\n {2}3\. Angelia 0\.4\.1 is too old/);
+  m.groups = 'angelia';
+  m.version = undefined;
   m.sudo = 'User angelia is not allowed to run sudo on box.';
   m.version = '0.4.48-old.1';
   await no(/names its version 0\.4\.48-old\.1, which is no release/);
@@ -586,4 +599,42 @@ test('Linux: what is not ready is said in one line', async (t) => {
   assert.match(check.text, /Nothing was changed/);
   assert.deepEqual(snapshot(m.root), before);
   assert.ok(!m.calls.some((c) => /apt-get|npm|systemctl (?!(--user )?is-)|install-broker/.test(c)));
+});
+
+test('Linux: both WhatsApp ids of the owner are in the table: the setup asks, and proves that the owner is known', async (t) => {
+  const LID = '11111111111111';
+  const table = TABLE.replace('owners: ["whatsapp:15550100001"]', `owners: ["whatsapp:15550100001", "whatsapp:${LID}@lid", "whatsapp:15550100002"]`).replace('"15550100001@s.whatsapp.net"', `"${LID}@lid"`);
+  const owners = (m) => loadPolicy(join(m.root, 'etc/angelia-secrets/policy.yaml'), { enforceOwnership: false }).owners;
+  const m = await server(t, { table });
+  const r = await m.go([['ends in 0001 also YOU', 'y'], ['ends in 0002 also YOU', ''], ...m.answers()]);
+  assert.equal(r.code, 0, r.text);
+  assert.deepEqual(owners(m), [`whatsapp:${LID}`, 'whatsapp:15550100001']);
+  assert.match(r.text, /ok {2}Angelia knows you/);
+  // Another owner of the table stays one for Angelia, and cannot say yes to logins.
+  const { loadConfigText } = await loadAngelia(m.angeliaRoot);
+  const cfg = loadConfigText(readFileSync(m.etc, 'utf8'), m.etc);
+  assert.deepEqual(cfg.plugins.secrets.config.owners, [`whatsapp:${LID}`, 'whatsapp:15550100001']);
+  if (REAL) assert.ok(cfg.turn_origin.owners.includes('whatsapp:15550100002'));
+
+  // The answer was wrong: the first command is refused, and all goes back.
+  const w = await server(t, { table });
+  w.secretCommand = null;
+  const before = [snapshot(w.root, STAYS), snapshot(w.home, SKIP)];
+  const ids = [['ends in 0001 also YOU', ''], ['ends in 0002 also YOU', '']];
+  const sendIt = ['I wait for it', async (opts) => {
+    w.secretCommand = 'refused';
+    w.started();
+    await new Promise((resolve) => { opts.until.addEventListener('abort', resolve); });
+    return null;
+  }];
+  const back = await w.go([...ids, ...w.answers(), sendIt, ['Put everything back now?', 'y']]);
+  assert.equal(back.code, 1);
+  assert.match(back.text, /Your command was refused[^]*It did not work\. I put everything back/);
+  assert.deepEqual([snapshot(w.root, STAYS), snapshot(w.home, SKIP)], before);
+
+  // Without the test: said, and set up.
+  w.secretCommand = null;
+  const skipped = await w.go([...ids, ...w.answers(), ['I wait for it', '']]);
+  assert.equal(skipped.code, 0, skipped.text);
+  assert.match(skipped.text, /Not tested if Angelia knows you: send \/secret status/);
 });

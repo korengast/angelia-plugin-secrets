@@ -1,9 +1,10 @@
 // The parts of the setup that both systems share: questions, an unfinished run, and the undo.
 
+import { basename } from 'node:path';
 import { isPlainText } from '../shared/keychain.mjs';
 import { Stopped } from './ask.mjs';
 import { isPluginCode } from './accept-lines.mjs';
-import { isAlive } from './angelia.mjs';
+import { PLUGIN_ID, isAlive } from './angelia.mjs';
 import { Journal, startOf, undo } from './journal.mjs';
 import { directChats, loginProfiles, ownersFor, secretsOffAt } from './people.mjs';
 
@@ -20,7 +21,40 @@ export async function askChat(ui, facts) {
   if (chats.length === 1) ui.say(`Your chat: ${chats[0].label}. Only this chat can say yes to a login.`);
   const off = secretsOffAt(chats[at], facts);
   if (off) throw new NotReady(`the routing table turns the secrets plugin off for your chat ("secrets: false" at ${off}). Then you could not answer there. Take that line out, accept the change (angelia accept), and run the setup again`);
-  return { ...chats[at], owners: ownersFor(chats[at], facts) };
+  const { owners, perhaps } = ownersFor(chats[at], facts);
+  if (perhaps.length > 0) ui.say('WhatsApp knows one person by two ids: the phone number, and another long number. The routing table has more than one owner, so I have to ask.');
+  for (const id of perhaps) {
+    if (await ui.yes(`Is the owner id that ends in ${id.slice(-4)} also YOU? With "yes" it can say yes to logins, so answer "no" for another person.`, false)) owners.push(id);
+  }
+  return { ...chats[at], owners };
+}
+
+/**
+ * The last step: the owner sends /secret status, and the plugin says if it knew the sender. Without this, a wrong owner id
+ * shows only later, when nobody can say yes.
+ * @param {{ ui: any, read: () => any, signal?: AbortSignal, everyMs?: number }} o read: status.json of the daemon
+ */
+export async function proveOwner({ ui, read, signal, everyMs = 1_000 }) {
+  const heard = async () => (await read())?.plugins?.find((x) => x.id === PLUGIN_ID)?.detail?.secretCommand;
+  for (let told = false; ;) {
+    signal?.throwIfAborted();
+    const was = await heard();
+    if (was === 'accepted') return 'Angelia knows you: your command was accepted';
+    if (was === 'refused') {
+      ui.say('Your command was refused: it came from an id that is not in the list of owners. So nobody could say yes to a login.');
+      if (await ui.yes('Put everything back now? Then run the setup again, and choose your own chat and ids.')) throw new Error('Angelia did not know you as the owner');
+      return 'NOT ready: put your other WhatsApp id into "owners" of the secrets plugin, turn_origin and the policy';
+    }
+    if (!told) ui.say('Now send this in your chat, and look here again after some seconds:\n\n  /secret status\n\nI wait for it. To go on without this test, press Enter.');
+    told = true;
+    const seen = new AbortController();
+    const timer = setInterval(async () => { if (await heard()) seen.abort(); }, everyMs);
+    try {
+      if (await ui.line('', { until: seen.signal }) !== null) return 'Not tested if Angelia knows you: send /secret status in your chat';
+    } finally {
+      clearInterval(timer);
+    }
+  }
 }
 
 /** How the owner says yes, for the last lines of the setup. */
@@ -107,17 +141,23 @@ function stillRuns({ pid, started }) {
  * yes. `settle` accepts that, and asks again when something else is there by then. When the setup failed right now, there
  * was no `ask`: without a yes (or a terminal) the undo still ends, and `settle` returns what the owner has to look at.
  * @param {{ ui: any, cli: any, table: string, as?: string, ours?: (journal: Journal) => (line: string) => boolean,
- *   oursNow?: (journal: Journal) => ((line: string) => boolean) | Promise<(line: string) => boolean> }} o
+ *   back?: (journal: Journal) => (line: string) => boolean, oursNow?: (journal: Journal) => ((line: string) => boolean) | Promise<(line: string) => boolean> }} o
+ *   back: the lines that only take the setup's own changes back, to tell them from the others in the list;
  *   ours: the lines that need no question; oursNow: the same when the setup failed right now; as: who runs angelia
  */
-export function acceptOnUndo({ ui, cli, table, as = '', ours = () => () => false, oursNow = ours }) {
+export function acceptOnUndo({ ui, cli, table, as = '', ours = () => () => false, oursNow = ours, back = () => () => false }) {
   const seen = new Map();
   const did = (journal) => journal.data.ops.some((x) => x.op === 'accept');
   const agree = async (journal, lines, mine) => {
     const open = lines.filter((l) => !isPluginCode(l) && !mine(l) && !seen.get(journal.dir)?.includes(l));
     if (open.length > 0) {
-      ui.say(`Going back accepts these changes of the routing table ${table}. An agent could have written some of them, so read each one:`);
-      for (const l of open) ui.say(`  ${l}`);
+      const own = back(journal);
+      const [setups, others] = [open.filter(own), open.filter((l) => !own(l))];
+      ui.say(`Going back accepts these changes of the routing table ${table}.`);
+      if (setups.length > 0) ui.say('What the setup wrote goes away, or is again as before:');
+      for (const l of setups) ui.say(`  ${l}`);
+      if (others.length > 0) ui.say('These are NOT from the setup. You or an agent changed them since, so read each one:');
+      for (const l of others) ui.say(`  ${l}`);
       if (!await ui.yes('Accept these changes?', false)) throw new Stopped(`you did not accept the changes of ${table}. Correct the table, then run the setup with --undo again`);
     }
     seen.set(journal.dir, lines);
@@ -162,6 +202,16 @@ export async function finishOldRun(ui, root, undoRun, ask = async (_journal) => 
   }
 }
 
+/** The time in the name of a run's folder (UTC), as the clock of this computer shows it. */
+function whenOf(dir) {
+  const name = basename(dir);
+  const m = /^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z/.exec(name);
+  if (!m) return name;
+  const d = new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z`);
+  const two = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+
 /** --undo: takes the last finished run back. */
 export async function undoLast(ui, root, undoRun, ask = async (_journal) => {}) {
   const last = Journal.list(root).at(-1);
@@ -169,8 +219,8 @@ export async function undoLast(ui, root, undoRun, ask = async (_journal) => {}) 
     ui.say('There is nothing to undo.');
     return;
   }
+  if (!await ui.yes(`Take the setup of ${whenOf(last.dir)} back?`, false)) throw new Stopped();
   await ask(last);
-  if (!await ui.yes(`Take the setup of ${last.dir.split('/').pop()} back?`, false)) throw new Stopped();
   await report(ui, await undoRun(last));
 }
 

@@ -14,12 +14,12 @@ import { parseYamlLite } from '../broker/yaml-lite.mjs';
 import { isPluginCode, linesOf } from './accept-lines.mjs';
 import { MIN_ANGELIA, MIN_NODE, PLUGIN_ID, angeliaCli, isAlive, packageOf, waitForPlugin } from './angelia.mjs';
 import { Stopped } from './ask.mjs';
-import { NotReady, acceptOnUndo, askChat, askOldPassword, askProfiles, draggedPath, finishOldRun, runSteps, sayHowToAnswer, undoLast } from './common.mjs';
+import { NotReady, acceptOnUndo, askChat, askOldPassword, askProfiles, draggedPath, finishOldRun, runSteps, sayHowToAnswer, proveOwner, undoLast } from './common.mjs';
 import { isPlainText } from '../shared/keychain.mjs';
 import { Journal, sha256, undo, writeFileWhole } from './journal.mjs';
 import { oldVaultNote } from './old-vault.mjs';
 import { PACKAGE_ROOT, copyItems, itemsHash, payloadItems } from './payload.mjs';
-import { isBoxed } from './people.mjs';
+import { isBoxed, whyOpen } from './people.mjs';
 import { linuxPolicy } from './policies.mjs';
 import { lastLine, versionAtLeast } from './run.mjs';
 import { editTable } from './table-tool.mjs';
@@ -92,9 +92,14 @@ export async function setUpLinux(o) {
   if (passwd.length < 7) throw new NotReady(`there is no user "${USER}" on this server. Set Angelia up as its server guide says (docs/linux-server.md), then run this again`);
   const who = { uid: Number(passwd[2]), gid: Number(passwd[3]), home: passwd[5] };
   const strong = (await sys('/usr/bin/id', ['-nG', USER])).out.trim().split(/\s+/).filter((g) => ['sudo', 'admin', 'wheel', 'root', 'docker', 'lxd', 'incus', 'incus-admin', 'adm', 'disk', 'shadow'].includes(g));
-  if (strong.length > 0) throw new NotReady(`the user "${USER}" is in the group ${strong[0]}, so its agents could become root. Take it out: gpasswd -d ${USER} ${strong[0]}`);
+  // What the owner can correct on its own is collected, so that it comes as one list.
+  const problems = [];
+  if (strong.length > 0) problems.push(`the user "${USER}" is in the group ${strong[0]}, so its agents could become root. Take it out: gpasswd -d ${USER} ${strong[0]}`);
   const sudo = await sys('/usr/bin/sudo', ['-n', '-l', '-U', USER]);
-  if (sudo.code !== 127 && !/is not allowed to run sudo/.test(sudo.out + sudo.err)) throw new NotReady(`the user "${USER}" may use sudo, so its agents could become root. Take that right away first`);
+  if (sudo.code !== 127 && !/is not allowed to run sudo/.test(sudo.out + sudo.err)) {
+    const rules = (sudo.out + sudo.err).split(/may run the following commands[^\n]*\n/)[1]?.split('\n').map((l) => l.trim()).filter(Boolean).slice(0, 5).join('; ');
+    problems.push(`the user "${USER}" may use sudo, so its agents could become root${rules ? `: ${rules}` : ''}. Take that right away, also when it is for one program only: the rule is in /etc/sudoers or a file in /etc/sudoers.d (see: sudo -l -U ${USER})`);
+  }
 
   const homeTable = `${who.home}/.angelia/workspace/routing.yaml`;
   const etcTable = '/etc/angelia/routing.yaml';
@@ -129,6 +134,7 @@ export async function setUpLinux(o) {
   const isFirst = (j) => j.data.what === 'setup';
   const accepting = acceptOnUndo({
     ui, cli: oldCli, table: homeTable, as: `, as the user "${USER}"`,
+    back: (j) => (j.data.tables ? linesOf(j.data.tables.now, j.data.tables.was) : () => false),
     // An untouched table goes back without a question, but only its own lines: the code of a plugin can have changed too.
     oursNow: async (j) => (j.data.tables && sha256(await readAsUser(homeTable) ?? '') === j.data.homeTable ? linesOf(j.data.tables.now, j.data.tables.was) : () => false),
   });
@@ -139,38 +145,51 @@ export async function setUpLinux(o) {
   if (!o.check) await finishOldRun(ui, backup, undoRun, ask);
   if (o.undoOnly) return undoLast(ui, backup, undoRun, ask);
 
-  if (existsSync(P(etcTable))) return updateLinux({ c, backup, undoRun, now, signal });
+  if (existsSync(P(etcTable))) {
+    if (problems.length > 0) throw new NotReady(asList(problems));
+    return updateLinux({ c, backup, undoRun, now, signal });
+  }
   const oldVault = oldPolicyNote(P);
   if (oldVault) ui.say(oldVault);
   // The setup makes a unit with this name. One that is there can have settings that it does not know, so it does not touch it.
   if (await isUnit(c, 'is-active') || await isUnit(c, 'is-enabled')) {
-    throw new NotReady('Angelia is already a system service here (the unit angelia.service, see it with: systemctl cat angelia), and there is no table at /etc/angelia/routing.yaml, so this setup did not make it. '
+    problems.push('Angelia is already a system service here (the unit angelia.service, see it with: systemctl cat angelia), and there is no table at /etc/angelia/routing.yaml, so this setup did not make it. '
       + `The setup can only start from Angelia as the service of the user "${USER}". Either go back to that: as root "systemctl disable --now angelia", move the file of the unit away, "systemctl daemon-reload", then as the user "${USER}" "angelia service install", and run the setup again. `
       + 'Or keep your unit and do the steps of docs/linux-guide.md by hand');
   }
   if (existsSync(P(POLICY))) {
-    throw new NotReady(`there are rules at ${POLICY}, but no table at ${etcTable}: a setup by hand is not finished. To let this setup do it, move the rules away and run it again (it writes new rules, and it uses a vault that is there): `
+    problems.push(`there are rules at ${POLICY}, but no table at ${etcTable}: a setup by hand is not finished. To let this setup do it, move the rules away and run it again (it writes new rules, and it uses a vault that is there): `
       + `mv ${POLICY} ${POLICY}.old   To finish it by hand, go on at step 3 of docs/linux-guide.md`);
   }
-  if (existsSync(P(VAULT)) && !hasVault(P)) throw new NotReady(`there is a folder ${VAULT} without a vault that this setup knows. It can hold an older vault with entries (vault.enc). Look at it. If you do not need it here, move the whole folder away, and keep it`);
+  if (existsSync(P(VAULT)) && !hasVault(P)) problems.push(`there is a folder ${VAULT} without a vault that this setup knows. It can hold an older vault with entries (vault.enc). Look at it. If you do not need it here, move the whole folder away, and keep it`);
 
+  const stop = (text) => { throw new NotReady(asList([...problems, text])); };
   // Root installs this version, and the user's own program names it: only a plain release number counts.
   const said = /^angelia (\S+)/m.exec((await asUser('angelia', ['--version'])).out)?.[1];
-  if (!said) throw new NotReady(`Angelia is not installed for the user "${USER}". Set it up first: https://useangelia.com`);
-  if (!/^\d+\.\d+\.\d+$/.test(said)) throw new NotReady(`Angelia names its version ${said.slice(0, 40)}, which is no release. Run as the user "${USER}": angelia update`);
+  if (!said) stop(`Angelia is not installed for the user "${USER}". Set it up first: https://useangelia.com`);
+  if (!/^\d+\.\d+\.\d+$/.test(said)) stop(`Angelia names its version ${said.slice(0, 40)}, which is no release. Run as the user "${USER}": angelia update`);
   const version = said;
-  if (!versionAtLeast(version, MIN_ANGELIA)) throw new NotReady(`Angelia ${version} is too old. Run as the user "${USER}": angelia update`);
+  if (!versionAtLeast(version, MIN_ANGELIA)) stop(`Angelia ${version} is too old. Run as the user "${USER}": angelia update`);
   const status = await statusNow();
-  if (!status || !isAlive(Number(status.pid))) throw new NotReady('Angelia does not run. Start it first, and send it a message to see that it answers');
-  if (!await isUserUnit(c, 'is-active')) {
-    throw new NotReady(`Angelia runs, but not as the service of the user "${USER}", and the setup could not bring it back the way it runs now. Stop it, run as the user "${USER}": angelia service install, then run the setup again`);
+  if (!status || !isAlive(Number(status.pid))) stop('Angelia does not run. Start it first, and send it a message to see that it answers');
+  // A system unit is said above already.
+  if (!await isUserUnit(c, 'is-active') && !await isUnit(c, 'is-active')) {
+    problems.push(`Angelia runs, but not as the service of the user "${USER}", and the setup could not bring it back the way it runs now. Stop it, run as the user "${USER}": angelia service install, then run the setup again`);
   }
-  if (status.config && status.config !== homeTable) throw new NotReady(`Angelia uses the table ${status.config}, and this setup knows only ${homeTable}`);
+  if (status.config && status.config !== homeTable) stop(`Angelia uses the table ${status.config}, and this setup knows only ${homeTable}`);
   const checked = await readAsUser(homeTable);
-  if (checked === null) throw new NotReady(`${homeTable} cannot be read`);
+  if (checked === null) stop(`${homeTable} cannot be read`);
   const facts = await readFacts(c, checked);
-  if (facts.secrets) throw new NotReady('the routing table has the secrets plugin already, set up by hand. Take it out first, or finish it with docs/linux-guide.md');
-  await checkAccepted(c, checked);
+  if (facts.secrets) {
+    problems.push(`the routing table has the secrets plugin already, set up by hand. Finish it with docs/linux-guide.md, or take it out: delete the block "secrets" under "plugins" in ${homeTable} ("angelia plugin disable" leaves it there), and "socket" under "turn_origin" when it names /run/angelia-origin. Then run: angelia accept`);
+  }
+  try {
+    await checkAccepted(c, checked);
+  } catch (err) {
+    if (!(err instanceof NotReady)) throw err;
+    problems.push(err.message);
+  }
+  if (problems.length > 0) throw new NotReady(asList(problems));
   ui.say('ok  this server has all that the setup needs');
   const needsBwrap = await sandboxNeedsHelp(c);
   if (o.check) {
@@ -188,7 +207,7 @@ export async function setUpLinux(o) {
   const byName = new Map(facts.profiles.map((p) => [p.name, p]));
   const profiles = await askProfiles(ui, facts, chat, (name) => (byName.get(name).backend === 'claude-code' ? null : 'logins on a server need Claude Code and its sandbox'));
   const boxed = await askSandbox(ui, facts, profiles);
-  if (needsBwrap && !await ui.yes('On this Ubuntu the sandbox of Claude Code does not start without one change: a copy of the program "bwrap" gets the right to make its own user spaces. This covers the WHOLE server: every Claude Code session on it uses the copy, and only the user "angelia" and root can run it. May I make this change?')) {
+  if (needsBwrap && !await ui.yes('On this Ubuntu the sandbox of Claude Code does not start without one change: a copy of the program "bwrap" gets the right to make its own user spaces. This covers the WHOLE server: every Claude Code session on it uses the copy, and only the user "angelia" and root can run it. Does another user of this server run Claude Code in a sandbox? That one would stop working. May I make this change?')) {
     throw new Stopped('without the sandbox an agent could say yes in your place, so there are no logins on this server');
   }
   const vault = await askVault(c);
@@ -217,11 +236,12 @@ export async function setUpLinux(o) {
         ['the routing table, now in /etc/angelia', async () => { edit = await writeEtcTable(c, journal, { facts, chat, boxed, checked }); }],
         ['the vault service and the login browser', () => installBroker(c, journal, vault)],
         ['the plugin', () => installPlugin(c, journal)],
-        ['your profiles may reach the vault service', () => openSockets(c, journal, profiles.map((p) => byName.get(p.name)))],
+        ['your profiles may reach the vault service, and ask for a login without a question of Claude Code first', () => openSockets(c, journal, profiles.map((p) => byName.get(p.name)))],
         ['accepted, and the profiles know the new rules', () => acceptAll(c, journal, { also: boxed, ...edit })],
         ['Tailscale lets the vault service show its form', () => setOperator(c, journal)],
         ['Playwright, for your agents', () => installPlaywright(c, journal)],
         ['Angelia', () => changeService(c, journal, status.pid)],
+        ['your chat', () => proveOwner({ ui, signal, read: statusNow, ...(o.waitMs ? { everyMs: 50 } : {}) })],
       ],
     });
   } finally {
@@ -246,7 +266,7 @@ function plan({ profiles, vault, needsBwrap, version }) {
 function lastWords(ui, profiles, existing, facts) {
   ui.say('');
   ui.say('Now you, by hand:');
-  ui.say('  1. In your chat, send: /secret status   (the answer proves that Angelia knows you)');
+  ui.say('  1. In your chat, send: /secret status   (it says if the vault is open)');
   ui.say(existing
     ? '  2. The vault is a read-only copy of your KeePass file. Later changes in your file do not come here.'
     : '  2. In your chat, send: /secret set Example login   (a form for your first login)');
@@ -303,32 +323,35 @@ async function checkAccepted({ ui, P, who, asUser, oldCli }, text) {
   if ((await oldCli.pending()).lines.length === 0) {
     ui.say('The setup moves the routing table to another folder. There, this would be different from what you accepted:');
     for (const l of lines) ui.say(`  ${l}`);
-    throw new NotReady('the routing table cannot move yet. Is it a path that starts at the folder of the table? Write it in full, from "/", then run: angelia accept. If it is anything else, a program changed the table at this moment: look at it first');
+    throw new NotReady('the routing table cannot move yet. Is it a path that starts at the folder of the table? Write it in full, from "/", then run: angelia accept ("nothing new" is a good answer). If it is anything else, a program changed the table at this moment: look at it first');
   }
   throw new NotReady(`the routing table has changes that you did not accept yet. As the user "${USER}", look at them with "angelia accept --check", then accept them or take them out`);
 }
 
+const named = (list) => list.map((p) => `${p.name} (${whyOpen(p)})`).join(', ');
+const asList = (list) => (list.length === 1 ? list[0] : `${list.length} things are not ready:\n${list.map((x, i) => `  ${i + 1}. ${x}`).join('\n')}`);
+
 /** @returns {Promise<string[]>} the profiles that get the sandbox */
 async function askSandbox(ui, facts, profiles) {
   const chosen = new Set(profiles.map((p) => p.name));
-  const off = facts.profiles.filter((p) => chosen.has(p.name) && !isBoxed(p)).map((p) => p.name);
+  const off = facts.profiles.filter((p) => chosen.has(p.name) && !isBoxed(p));
   if (off.length > 0) {
-    ui.say(`An agent with logins has to run in a sandbox, or it could say yes in your place. It is off for: ${off.join(', ')}.`);
+    ui.say(`An agent with logins has to run in a sandbox, or it could say yes in your place. These do not, or not strictly enough: ${named(off)}.`);
     if (!await ui.yes('Turn the sandbox on for these profiles? Their agents then edit files without a question, ask before other commands, and reach only their own folders.')) {
       throw new Stopped('without the sandbox there are no logins on this server');
     }
   }
   const others = facts.profiles.filter((p) => !chosen.has(p.name) && !isBoxed(p));
-  const can = others.filter((p) => p.backend === 'claude-code').map((p) => p.name);
-  const cannot = others.filter((p) => p.backend !== 'claude-code').map((p) => p.name);
+  const can = others.filter((p) => p.backend === 'claude-code');
+  const cannot = others.filter((p) => p.backend !== 'claude-code');
   let more = [];
   if (can.length > 0) {
-    ui.say(`All agents run as one user, so an agent WITHOUT a sandbox could also say yes in your place, in any profile. Without one: ${can.join(', ')}.`);
+    ui.say(`All agents run as one user, so an agent without a strict sandbox could also say yes in your place, in any profile. Here: ${named(can)}.`);
     if (await ui.yes('Turn the sandbox on for these too?')) more = can;
   }
   const left = [...(more.length > 0 ? [] : can), ...cannot];
-  if (left.length > 0) ui.say(`Note: your yes is only as strong as these profiles without a sandbox: ${left.join(', ')}.`);
-  return [...off, ...more];
+  if (left.length > 0) ui.say(`Note: your yes is only as strong as these profiles without a strict sandbox: ${named(left)}.`);
+  return [...off, ...more].map((p) => p.name);
 }
 
 /** Does this Ubuntu keep bwrap back, with no other bwrap named for Claude Code? */
@@ -449,7 +472,11 @@ async function writeEtcTable({ P, readAsUser, asUser, homeTable, etcTable, who }
       if (bin.startsWith(`${who.home}/`)) changes.push({ set: at('bin'), value: bin });
     }
   }
-  for (const owner of chat.owners) changes.push({ add: ['turn_origin', 'owners'], value: owner });
+  // Without a block "turn_origin", Angelia takes "owners" of the table for it. The setup writes that block, so it keeps them.
+  // The ids come from Angelia with their app in front; each one has to be in the checked text itself.
+  const isListed = (id) => raw.owners.some((o) => String(o) === id || String(o) === id.slice(id.indexOf(':') + 1));
+  const byDefault = raw.turn_origin?.owners === undefined && Array.isArray(raw.owners) && facts.originOwners.every(isListed) ? facts.originOwners : [];
+  for (const owner of new Set([...byDefault, ...chat.owners])) changes.push({ add: ['turn_origin', 'owners'], value: owner });
   changes.push(
     { set: ['turn_origin', 'socket'], value: { path: '/run/angelia-origin/turn-origin.sock', group: 'angelia-origin' } },
     { set: ['plugins', PLUGIN_ID], value: { enabled: true, config: { mode: 'broker', agent_socket: '/run/angelia-secrets/agent.sock', approval_chat: chat.chat, owners: chat.owners } } },
@@ -459,6 +486,8 @@ async function writeEtcTable({ P, readAsUser, asUser, homeTable, etcTable, who }
   const now = yaml.parse(table);
   // For an undo: what the table in the home has, with the values that a role or a default gives.
   const was = structuredClone(raw);
+  if (byDefault.length > 0) was.turn_origin = { ...raw.turn_origin, owners: [...byDefault] };
+  const known = structuredClone(was);
   for (const p of facts.profiles.filter((x) => boxed.includes(x.name))) {
     was.profiles[p.name].sandbox ??= p.sandbox;
     was.profiles[p.name].permission_mode ??= p.mode;
@@ -466,12 +495,14 @@ async function writeEtcTable({ P, readAsUser, asUser, homeTable, etcTable, who }
   Object.assign(journal.data, { homeTable: sha256(text), tables: { was, now } });
   journal.writeFile(P(etcTable), table, { mode: 0o640, uid: 0, gid: who.gid });
   return {
-    ours: linesOf(raw, now),
+    ours: either(linesOf(raw, now), linesOf(known, now)),
     unchanged: () => {
       if (readFileSync(P(etcTable), 'utf8') !== table) throw new Error(`${etcTable} was changed while the setup ran. Look at the change, then run the setup again`);
     },
   };
 }
+
+const either = (a, b) => (line) => a(line) || b(line);
 
 const unitFile = (u) => `/etc/systemd/system/${u}`;
 const INSTALLED = [
@@ -528,7 +559,14 @@ async function installPlugin({ P, who, asUser, newCli }, journal) {
   }
 }
 
-/** The sandbox stops commands from opening a socket; a profile with logins needs it. */
+/**
+ * Claude Code then runs this one command without its own question: the owner says yes to the login itself, and two
+ * questions for one login teach a person to say yes without reading. A chain, a pipe, a redirection, $(...) or a
+ * variable before it still asks (tried with Claude Code 2.1.329).
+ */
+const LOGIN_RULE = 'Bash(angelia-secrets login *)';
+
+/** The sandbox stops commands from opening a socket; a profile with logins needs it. And LOGIN_RULE. */
 async function openSockets({ readAsUser, writeAsUser }, journal, profiles) {
   for (const p of profiles) {
     const path = join(p.cwd, '.claude/settings.json');
@@ -539,9 +577,12 @@ async function openSockets({ readAsUser, writeAsUser }, journal, profiles) {
     } catch {
       throw new Error(`${path} is not JSON; correct it first`);
     }
-    if (doc.sandbox?.network?.allowAllUnixSockets === true) continue;
-    doc.sandbox = { ...doc.sandbox, network: { ...doc.sandbox?.network, allowAllUnixSockets: true } };
-    journal.add({ op: 'sockets', path, made: before === null });
+    const open = doc.sandbox?.network?.allowAllUnixSockets !== true;
+    const rule = !doc.permissions?.allow?.includes(LOGIN_RULE);
+    if (!open && !rule) continue;
+    if (open) doc.sandbox = { ...doc.sandbox, network: { ...doc.sandbox?.network, allowAllUnixSockets: true } };
+    if (rule) doc.permissions = { ...doc.permissions, allow: [...(doc.permissions?.allow ?? []), LOGIN_RULE] };
+    journal.add({ op: 'sockets', path, made: before === null, open, rule });
     await writeAsUser(path, `${JSON.stringify(doc, null, 2)}\n`);
   }
 }
@@ -622,11 +663,17 @@ function undoPlan(c, { cli, accept }) {
       },
       playwright: async ({ path }) => { await asUser('/usr/bin/rm', ['-rf', path]); },
       operator: async ({ old }) => { await must('/usr/bin/tailscale', ['set', `--operator=${old}`]); },
-      sockets: async ({ path, made }) => {
+      // An older journal has only the socket.
+      sockets: async ({ path, made, open = true, rule = false }) => {
         const text = await readAsUser(path);
         if (text === null) return;
         const doc = JSON.parse(text);
-        delete doc.sandbox?.network?.allowAllUnixSockets;
+        if (rule && Array.isArray(doc.permissions?.allow)) {
+          doc.permissions.allow = doc.permissions.allow.filter((x) => x !== LOGIN_RULE);
+          if (doc.permissions.allow.length === 0) delete doc.permissions.allow;
+          if (Object.keys(doc.permissions).length === 0) delete doc.permissions;
+        }
+        if (open) delete doc.sandbox?.network?.allowAllUnixSockets;
         if (doc.sandbox?.network && Object.keys(doc.sandbox.network).length === 0) delete doc.sandbox.network;
         if (doc.sandbox && Object.keys(doc.sandbox).length === 0) delete doc.sandbox;
         if (made && Object.keys(doc).length === 0) await asUser('/bin/sh', ['-c', 'rm -f "$1"; rmdir "$(dirname "$1")" 2> /dev/null || true', 'sh', path]);

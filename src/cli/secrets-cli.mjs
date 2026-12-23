@@ -328,7 +328,7 @@ function finishWeb(j, out, err) {
     return 1;
   }
   const address = `ws+unix:${SESSION_SOCKET}:/session/${j.session}`;
-  out(j.confirmed ? 'ok: signed in' : 'ok: the login box is gone, so the site most likely took the login. Look at the page before you go on.');
+  out(j.confirmed ? 'ok: signed in' : 'ok: the login was typed and sent, and the login box is gone. Look at the page now: it must show the account.');
   out(`session: ${address}`);
   out(`ends: in ${minutes(j.expiresInMs)}, or with: angelia-secrets close all`);
   out('Python Playwright (one client at a time):');

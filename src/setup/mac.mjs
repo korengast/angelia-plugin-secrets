@@ -12,7 +12,7 @@ import { checkSecretsConfig } from '../plugin/checks.mjs';
 import { KEYCHAIN_SERVICE, chatItem, createKeychain, isPlainText, sameItem } from '../shared/keychain.mjs';
 import { MIN_ANGELIA, MIN_NODE, PLUGIN_ID, angeliaCli, isAlive, packageOf, readStatus, waitForPlugin } from './angelia.mjs';
 import { linesOf } from './accept-lines.mjs';
-import { NotReady, acceptOnUndo, askChat, askNewPassword, askOldPassword, askProfiles, draggedPath, finishOldRun, runSteps, sayHowToAnswer, undoLast } from './common.mjs';
+import { NotReady, acceptOnUndo, askChat, askNewPassword, askOldPassword, askProfiles, draggedPath, finishOldRun, runSteps, sayHowToAnswer, proveOwner, undoLast } from './common.mjs';
 import { Stopped } from './ask.mjs';
 import { BROKER_REFS, buildChromeLogin } from './chrome-login.mjs';
 import { Journal, sha256, undo } from './journal.mjs';
@@ -168,6 +168,8 @@ export async function setUpMac(o) {
           if (readFileSync(table, 'utf8') !== edited) throw new Error(CHANGED);
         })],
         ['Angelia', () => restart({ ui, journal, cli, stateDir, oldPid: status.pid, wantOpen: autoOpen, waitMs: o.waitMs })],
+        // Not when the owner restarts later.
+        ['your chat', () => (did(journal, 'restart') ? proveOwner({ ui, signal, read: () => readStatus(stateDir), ...(o.waitMs ? { everyMs: 50 } : {}) }) : 'After the restart, send /secret status in your chat')],
       ],
     });
   } finally {

@@ -303,7 +303,7 @@ test('the CLI: login, sessions, close', async (t) => {
   assert.equal(r.err, 'waiting for approval in your DM (the owner answers there)');
   const address = `ws+unix:/run/angelia-secrets/login-session.sock:/session/${SID(1)}`;
   assert.deepEqual(r.out.split('\n'), [
-    'ok: the login box is gone, so the site most likely took the login. Look at the page before you go on.',
+    'ok: the login was typed and sent, and the login box is gone. Look at the page now: it must show the account.',
     `session: ${address}`,
     'ends: in 30 minutes, or with: angelia-secrets close all',
     'Python Playwright (one client at a time):',

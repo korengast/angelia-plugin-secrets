@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { isListedOwnerId, listedOwner } from '../src/broker/policy.mjs';
 import { checkSecretsConfig } from '../src/plugin/checks.mjs';
+import { register } from '../src/plugin/index.mjs';
 import { isInstanceOwnerDm } from '../src/plugin/owner-gate.mjs';
 import { ownersFor } from '../src/setup/people.mjs';
 
@@ -37,17 +38,41 @@ test('who may say yes is as strict as before', () => {
   assert.equal(isInstanceOwnerDm(dm(LID), {}, [`whatsapp:${LID}`]), true);
 });
 
-test('the setup writes owner ids that match the sender of a @lid chat', () => {
+test('the setup writes owner ids that match the sender of a @lid chat, and asks when it cannot know', () => {
   const chat = { id: `whatsapp:${LID}`, chat: `whatsapp:${LID}@lid`, platform: 'whatsapp' };
-  const facts = (owners) => ({ owners, originOwners: [] });
+  const facts = (owners, originOwners = []) => ({ owners, originOwners });
   const dm = (sender, owners) => isInstanceOwnerDm({ inbound: { platform: 'whatsapp', sender, isGroup: false } }, {}, owners);
-  assert.deepEqual(ownersFor(chat, facts([])), [`whatsapp:${LID}`]);
-  assert.equal(dm(LID, ownersFor(chat, facts([]))), true);
-  // Angelia names this person by the number once it knows it.
-  assert.equal(dm(PHONE, ownersFor(chat, facts([`whatsapp:${PHONE}`]))), true);
-  assert.deepEqual(ownersFor(chat, facts([`whatsapp:${PHONE}`, 'whatsapp:15550100002'])), [`whatsapp:${LID}`], 'two owners: nobody can tell');
-  const phone = { id: `whatsapp:${PHONE}`, chat: `whatsapp:${PHONE}@s.whatsapp.net`, platform: 'whatsapp' };
-  assert.deepEqual(ownersFor(phone, facts(['whatsapp:15550100002'])), [`whatsapp:${PHONE}`], 'two numbers are two people');
+  const [lid, phone, other] = [`whatsapp:${LID}`, `whatsapp:${PHONE}`, 'whatsapp:15550100002'];
+  assert.deepEqual(ownersFor(chat, facts([])), { owners: [lid], perhaps: [] });
+  assert.equal(dm(LID, ownersFor(chat, facts([])).owners), true);
+  // One owner, of the other kind: Angelia names this person by the number once it knows it.
+  assert.deepEqual(ownersFor(chat, facts([phone])), { owners: [lid, phone], perhaps: [] });
+  assert.equal(dm(PHONE, ownersFor(chat, facts([phone])).owners), true);
+  // The table has both ids of the owner: it can also be two people.
+  for (const l of [lid, `${lid}@lid`]) {
+    for (const f of [facts([phone, l]), facts([l, phone]), facts([phone], [l]), facts([l], [phone])]) assert.deepEqual(ownersFor(chat, f), { owners: [lid], perhaps: [phone] }, JSON.stringify(f));
+  }
+  assert.deepEqual(ownersFor(chat, facts([other, `${lid}@lid`, phone])), { owners: [lid], perhaps: [other, phone] });
+  assert.deepEqual(ownersFor(chat, facts([phone, other])), { owners: [lid], perhaps: [phone, other] });
+  assert.deepEqual(ownersFor(chat, facts([lid, 'whatsapp:22222222222222@lid'])), { owners: [lid], perhaps: [] }, 'two @lid ids are two people');
+  const byPhone = { id: phone, chat: `${phone}@s.whatsapp.net`, platform: 'whatsapp' };
+  assert.deepEqual(ownersFor(byPhone, facts([other])), { owners: [phone], perhaps: [] }, 'two numbers are two people');
+  assert.deepEqual(ownersFor(byPhone, facts([phone, `${lid}@lid`])), { owners: [phone], perhaps: [lid] });
+  assert.deepEqual(ownersFor({ id: 'telegram:5', chat: 'telegram:5', platform: 'telegram' }, facts(['telegram:6', phone])), { owners: ['telegram:5'], perhaps: [] });
+});
+
+test('the plugin tells the setup if the last /secret came from an owner', async () => {
+  for (const [sender, isGroup, want] of [[PHONE, false, 'accepted'], ['15550100002', false, 'refused'], ['15550100002', true, undefined]]) {
+    let status;
+    let command;
+    register({
+      config: { mode: 'broker', agent_socket: '/nowhere/agent.sock', owners: [`whatsapp:${PHONE}`] }, cfg: { profiles: {}, routes: [] }, features: ['private-paths', 'cli-call'], stateDir: '/nowhere',
+      registerStatusProvider: (f) => { status = f; }, registerChatCommand: (c) => { command = c; }, registerApiRoute: () => {},
+    });
+    assert.equal(status().secretCommand, undefined);
+    await command.run({ args: 'policy nonsense', key: 'k', reply: async () => {}, inbound: { platform: 'whatsapp', sender, isGroup } });
+    assert.equal(status().secretCommand, want, `${sender} ${isGroup}`);
+  }
 });
 
 test('the sandbox check is the same command and the same advice in every place', () => {

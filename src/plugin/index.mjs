@@ -1092,9 +1092,13 @@ function registerImpl(api, testOverrides) {
     return noSwipe ? [...issues, noSwipe] : issues;
   });
 
+  /** @type {'accepted' | 'refused' | null} the last /secret in a private chat: did the sender count as an owner? */
+  let secretCommand = null;
   api.registerStatusProvider?.(() => ({
     ...statusSnapshot,
     ...(scopedConfigIssues.length > 0 ? { configErrors: [...scopedConfigIssues] } : {}),
+    // For the setup, which waits for the owner's first command.
+    ...(secretCommand ? { secretCommand } : {}),
   }));
 
   api.registerChatCommand({
@@ -1108,11 +1112,13 @@ function registerImpl(api, testOverrides) {
       const cfg = api.cfg;
       const effectiveCfg = ctx.config ?? pluginCfg;
       if (!isInstanceOwnerDm(ctx, cfg, effectiveCfg.owners)) {
+        if (ctx.inbound?.isGroup === false) secretCommand = 'refused';
         await ctx.reply('Permission denied: /secret is restricted to instance owners in private DM chats.');
         return;
       }
       const offBefore = noticesOff(cfg);
       ownerChats.add(ctx.key);
+      secretCommand = 'accepted';
       const offNow = noticesOff(cfg);
 
       const tokens = splitTokens(ctx.args);

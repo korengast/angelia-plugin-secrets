@@ -39,7 +39,7 @@ async function mac(t, { table, tailscale = fakeTailscale(), on = () => null, loa
     if (args[0] === 'send') { sent.push(args); return ok(); }
     if (args[0] === 'restart') {
       const on1 = existsSync(join(a.state, 'plugins/secrets'));
-      a.setStatus(process.pid, on1 ? [{ id: 'secrets', ...(loaded ? { state: 'loaded', detail: { reachable: true, unlocked: existsSync(join(home, 'keychain.json')) } } : { state: 'failed', error: 'no good' }) }] : undefined);
+      a.setStatus(process.pid, on1 ? [{ id: 'secrets', ...(loaded ? { state: 'loaded', detail: { reachable: true, unlocked: existsSync(join(home, 'keychain.json')), secretCommand: 'accepted' } } : { state: 'failed', error: 'no good' }) }] : undefined);
       return ok();
     }
     return null;

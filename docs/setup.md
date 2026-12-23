@@ -23,7 +23,7 @@ On a server, as root (`sudo -i`):
 umask 022 && git clone https://github.com/korengast/angelia-plugin-secrets /opt/src/angelia-plugin-secrets && node /opt/src/angelia-plugin-secrets/bin/angelia-secrets-setup.mjs
 ```
 
-The setup checks the computer and tests that your phone gets a page. It asks which chat is yours, which profiles may log in, and where your passwords are. Then it shows what it will do and asks `Go?`. If something fails, or you press Ctrl-C, it puts everything back.
+The setup checks the computer and tests that your phone gets a page. It asks which chat is yours, which profiles may log in, and where your passwords are. Then it shows what it will do and asks `Go?`. At the end it waits until you send `/secret status` in your chat, to prove that Angelia knows you as the owner. If something fails, or you press Ctrl-C, it puts everything back.
 
 - `--check` shows the plan and changes nothing. `--undo` takes the last setup back. A vault with logins always stays.
 - **`--undo` on a server** goes back to the routing table in the home of `angelia`. It lists what changes in that table and asks before it accepts it: an agent without a sandbox could have changed that file. If you changed `/etc/angelia/routing.yaml` or the rules after the setup, your file is kept next to the old place as `....kept-<time>`, and the last lines say what to copy.
@@ -41,6 +41,7 @@ The setup checks the computer and tests that your phone gets a page. It asks whi
 - **Mac: the vault opens by itself after a restart?** With "yes", every program of your Mac user can read the password, and with it the whole vault, without asking you. That includes the shell commands of your agents, also in a sandbox. With "no" (the default), send `/secret unlock` after each restart. To change it later, send `/secret auto-unlock on` or `/secret auto-unlock off` in your chat. "On" asks for the vault password in a form; "off" deletes the password from your Keychain.
 - **Mac: agents without a sandbox.** Everything runs as your one Mac user. The setup closes its folder to the file tools of your agents, but an agent with a shell and no sandbox can still open it and change the rules. The plan names these profiles. `secrets: false` turns the plugin off for a profile, but does not stop this. What holds against such an agent, and what does not: ["What holds against an agent that can write the private paths"](../README.md#entry-parametric-actions-and-a-read-only-vault) in the reference.
 - **A KeePass file that you have** is opened read-only. On a Mac it stays where it is, in a folder of its own. A server gets a copy, so later changes in your file do not come there.
+- **Server: one question for each login.** The setup lets the profiles with logins run `angelia-secrets login ...` without the question of Claude Code. You still say yes to the login itself. If you see two questions, Claude Code does not trust the folder of the profile yet ([how to](https://github.com/korengast/angelia/blob/main/docs/linux-server.md)).
 - **Server: the sandbox.** All agents run as one user. An agent without a sandbox could say yes in your place.
 - **Server: the change for Ubuntu.** It lets the sandbox of Claude Code start. It covers the whole server.
 - **Server: the routing table** moves to `/etc/angelia/routing.yaml`. Only root can change it from then on.
