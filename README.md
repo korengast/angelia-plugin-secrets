@@ -467,3 +467,7 @@ Development / test overrides (do not use in production):
 npm test
 npm run lint
 ```
+
+## Licence
+
+MIT (`LICENSE`), with one exception: the public suffix list in `vendor/public-suffixes.txt` is under MPL-2.0. The licences of the code in `vendor/kdbxweb.mjs` are in `vendor/kdbxweb.LICENSE`.

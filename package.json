@@ -4,7 +4,7 @@
   "private": true,
   "description": "Angelia plugin: secrets broker",
   "type": "module",
-  "license": "MIT",
+  "license": "MIT AND MPL-2.0",
   "main": "./src/plugin/index.mjs",
   "exports": {
     ".": "./src/plugin/index.mjs"
