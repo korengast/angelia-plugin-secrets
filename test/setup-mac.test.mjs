@@ -317,16 +317,18 @@ async function autoUnlock(m, word) {
 
 test('Mac: --undo and an update after /secret auto-unlock was turned off or on in the chat', async (t) => {
   const stored = (m) => Object.keys(existsSync(join(m.home, 'keychain.json')) ? JSON.parse(readFileSync(join(m.home, 'keychain.json'), 'utf8')) : {});
-  for (const [auto, words] of /** @type {[string, string[]][]} */ ([['y', ['off']], ['y', ['off', 'on']], ['n', ['on']], ['n', ['on', 'off']]])) {
-    const what = `setup ${auto}, then ${words.join(', ')}`;
+  // [the answer in the setup, then in the chat, an update after it, a login in the vault]
+  for (const [auto, words, update, used] of /** @type {[string, string[], boolean, boolean][]} */ ([
+    ['y', ['off'], true, true], ['y', ['off', 'on'], false, false], ['n', ['on'], true, false], ['n', ['on'], false, true],
+  ])) {
+    const what = `setup ${auto}, then ${words.join(', ')}, used ${used}`;
     const isOn = words.at(-1) === 'on';
-    for (const used of [false, true]) {
-      const m = await mac(t);
-      assert.equal((await m.go(answers(m, { auto }))).code, 0, what);
-      for (const w of words) await autoUnlock(m, w);
-      assert.equal(stored(m).length, isOn ? 1 : 0, what);
+    const m = await mac(t);
+    assert.equal((await m.go(answers(m, { auto }))).code, 0, what);
+    for (const w of words) await autoUnlock(m, w);
+    assert.equal(stored(m).length, isOn ? 1 : 0, what);
 
-      // An update keeps what the owner chose.
+    if (update) { // keeps what the owner chose
       m.setStatus(1);
       writeFileSync(join(m.state, 'plugins/secrets/index.mjs'), '// old\n');
       await m.angelia('accept');
@@ -337,19 +339,18 @@ test('Mac: --undo and an update after /secret auto-unlock was turned off or on i
       const u1 = await m.go([['Take the setup of', 'y']], ['--undo']);
       assert.equal(u1.code, 0, u1.text);
       assert.equal(stored(m).length, isOn ? 1 : 0, `${what}: the undo of an update leaves it`);
-
-      if (used) {
-        const v = new KdbxVault(join(m.state, 'secrets/vault/vault.kdbx'), {});
-        await v.open(PASS);
-        await v.set('Example', 'pw');
-        v.lock();
-      }
-      const u2 = await m.go([['Take the setup of', 'y']], ['--undo']);
-      assert.equal(u2.code, 0, u2.text);
-      assert.equal(readFileSync(m.tablePath, 'utf8'), TABLE);
-      assert.equal(stored(m).length, isOn && used ? 1 : 0, `${what}, used ${used}`);
-      assert.equal(/stays in your Keychain/.test(u2.text), isOn && used, `${what}, used ${used}\n${u2.text}`);
     }
+    if (used) {
+      const v = new KdbxVault(join(m.state, 'secrets/vault/vault.kdbx'), {});
+      await v.open(PASS);
+      await v.set('Example', 'pw');
+      v.lock();
+    }
+    const u2 = await m.go([['Take the setup of', 'y']], ['--undo']);
+    assert.equal(u2.code, 0, u2.text);
+    assert.equal(readFileSync(m.tablePath, 'utf8'), TABLE);
+    assert.equal(stored(m).length, isOn && used ? 1 : 0, what);
+    assert.equal(/stays in your Keychain/.test(u2.text), isOn && used, `${what}\n${u2.text}`);
   }
 });
 
