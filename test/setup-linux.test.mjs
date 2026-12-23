@@ -1,6 +1,6 @@
 // The setup on a Linux server, with a folder in place of "/" and stand-ins for every program of the system.
 // Nothing here changes this machine: no real apt, npm, systemctl, tailscale, runuser or installer runs.
-import { test } from 'node:test';
+import { test as nodeTest } from 'node:test';
 import assert from 'node:assert/strict';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -14,6 +14,11 @@ import { run as realRun } from '../src/setup/run.mjs';
 import { PHONE, fakeTailscale, opens } from './helpers/fake-tailscale.mjs';
 import { makeTempDir } from './helpers/index.mjs';
 import { TABLE, bad, makeAngelia, ok, scripted, snapshot } from './helpers/setup-home.mjs';
+
+// The setup's own shell lines need GNU tools (chmod --reference) and the paths of Ubuntu, so macOS cannot run them.
+const skip = process.platform === 'linux' ? false : 'the Linux setup runs only on Linux';
+/** @type {(name: string, fn: (t: any) => Promise<void>) => void} */
+const test = (name, fn) => { nodeTest(name, { skip }, fn); };
 
 const PASS = 'Fake-Master-Pass-77';
 const KDF = { algorithm: 'argon2id', memory: 8192, passes: 1, parallelism: 1 };

@@ -118,6 +118,7 @@ export async function makeAngelia(home, { table = TABLE } = {}) {
     symlinkSync(YAML, join(root, 'node_modules/yaml'));
   }
   symlinkSync(join(root, 'dist/cli/cli.js'), join(bin, 'angelia'));
+  symlinkSync(process.execPath, join(bin, 'node')); // macOS has no node in /usr/bin, and angelia starts with "env node"
   const tablePath = join(state, 'workspace/routing.yaml');
   writeFile(tablePath, table);
   for (const p of ['assistant', 'club', 'shop']) mkdirSync(join(state, 'workspace/profiles', p), { recursive: true });
