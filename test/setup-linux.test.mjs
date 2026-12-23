@@ -70,6 +70,7 @@ async function server(t, { table = TABLE, restricted = '1', on = () => null } = 
     apparmor_parser: () => ok(),
     systemctl: (args) => {
       if (args[0] === 'is-active') return m.service === 'system' ? ok() : bad();
+      if (args[0] === 'is-enabled') return m.unitOn || m.service === 'system' ? ok() : bad();
       if (args[0] === 'restart') started();
       return ok();
     },
@@ -114,6 +115,8 @@ async function server(t, { table = TABLE, restricted = '1', on = () => null } = 
       }
       if (cmd === '/usr/bin/node') return realRun(process.execPath, more, { ...opts, env });
       if (cmd.endsWith('/bwrap')) return ok('ok\n');
+      if (cmd === '/usr/bin/systemctl' && more[1] === 'is-active') return m.service === 'user' && !m.userOff ? ok() : bad();
+      if (cmd === '/usr/bin/systemctl' && more[1] === 'is-enabled') return m.userOff ? bad() : ok();
       if (cmd === '/usr/bin/systemctl') { m.userRestart = true; a.setStatus(1); return ok(); }
       assert.ok(['/usr/bin/cat', '/bin/sh', '/usr/bin/test', '/usr/bin/rm'].includes(cmd), cmd);
       return realRun(cmd, more, { ...opts, env });
@@ -386,6 +389,46 @@ test('Linux: a failed setup accepts only its own lines when it goes back, and st
   }
 });
 
+test('Linux: Angelia that runs in another way is named before any change, and nothing is started twice', async (t) => {
+  const m = await server(t);
+  const was = [snapshot(m.root), snapshot(m.home)];
+  const no = async (re) => {
+    m.calls.length = 0;
+    const r = await m.go([]);
+    assert.equal(r.code, 1);
+    assert.match(r.said.at(-1), re);
+    assert.deepEqual([snapshot(m.root), snapshot(m.home)], was);
+    assert.ok(!m.calls.some((c) => /apt-get|npm|install-broker|systemctl (--user )?(re)?(start|enable|disable|stop)/.test(c)), m.calls.join('\n'));
+  };
+  m.service = 'system';
+  await no(/already a system service here[^]*systemctl disable --now angelia[^]*angelia service install[^]*docs\/linux-guide\.md by hand/);
+  m.service = 'user';
+  m.unitOn = true; // stopped, but it starts with the server
+  await no(/already a system service here/);
+  m.unitOn = false;
+  m.userOff = true; // in a terminal, for example
+  await no(/Angelia runs, but not as the service of the user "angelia"[^]*angelia service install/);
+  m.userOff = false;
+
+  // The undo restarts what ran before, and an older journal does not say what that was.
+  for (const [user, off, want] of [[true, false, true], [false, false, undefined], [undefined, true, undefined], [undefined, false, true]]) {
+    assert.equal((await m.go(m.answers())).code, 0);
+    const dir = join(m.root, 'var/lib/angelia-secrets-setup');
+    const file = join(dir, readdirSync(dir)[0], 'journal.json');
+    const j = JSON.parse(readFileSync(file, 'utf8'));
+    assert.equal(j.ops.find((o) => o.op === 'service').user, true);
+    j.ops.find((o) => o.op === 'service').user = user;
+    writeFileSync(file, JSON.stringify(j));
+    m.userOff = off;
+    m.userRestart = undefined;
+    const u = await m.go(m.undo, ['--undo']);
+    assert.equal(u.code, 0, u.text);
+    assert.equal(m.userRestart, want, `${user} ${off}`);
+    m.userOff = false;
+    m.setStatus(1);
+  }
+});
+
 test('Linux: a login browser that the owner removed stays away', async (t) => {
   const m = await server(t);
   assert.equal((await m.go(m.answers())).code, 0);
@@ -496,7 +539,7 @@ test('Linux: an old vault is seen before any change, and never touched', async (
   assert.match((await n.go([])).said.at(-1), /an older vault with entries \(vault\.enc\)/);
   mkdirSync(join(n.root, 'etc/angelia-secrets'));
   cpSync(policy, join(n.root, 'etc/angelia-secrets/policy.yaml'));
-  assert.match((await n.go([])).text, /NOTE: your policy keeps its old vault[^]*Nothing is set up: there is a policy/);
+  assert.match((await n.go([])).text, /NOTE: your policy keeps its old vault[^]*Nothing is set up: there are rules at \/etc\/angelia-secrets\/policy\.yaml, but no table[^]*mv \/etc\/angelia-secrets\/policy\.yaml \S+\.old [^]*step 3 of docs\/linux-guide\.md/);
   rmSync(join(n.root, 'etc/angelia-secrets'), { recursive: true });
   assert.deepEqual([snapshot(n.root), snapshot(n.home)], before);
 });
@@ -542,5 +585,5 @@ test('Linux: what is not ready is said in one line', async (t) => {
   assert.equal(check.code, 0, check.text);
   assert.match(check.text, /Nothing was changed/);
   assert.deepEqual(snapshot(m.root), before);
-  assert.ok(!m.calls.some((c) => /apt-get|npm|systemctl|install-broker/.test(c)));
+  assert.ok(!m.calls.some((c) => /apt-get|npm|systemctl (?!(--user )?is-)|install-broker/.test(c)));
 });

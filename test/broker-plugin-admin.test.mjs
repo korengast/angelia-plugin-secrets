@@ -1287,7 +1287,7 @@ assert.equal(r3.status, 403);
             const token = /\/2fa\/enroll\/([0-9a-f]{64})/.exec(s)?.[1];
             if (token) twoFactorStore.completePasskeyEnrollment(token, passkey.create(twoFactorStore.getPasskeyEnrollmentView(token)));
           },
-          stderr: () => {}, pollMs: 5, readSecret: async () => 'yes',
+          stderr: () => {}, pollMs: 5, hasTerminal: () => true, readSecret: async () => 'yes',
         },
       );
       assert.deepEqual(twoFactorStore.summary().passkeys.map((p) => p.label), ['yubi']);

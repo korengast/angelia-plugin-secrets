@@ -142,7 +142,16 @@ export async function setUpLinux(o) {
   if (existsSync(P(etcTable))) return updateLinux({ c, backup, undoRun, now, signal });
   const oldVault = oldPolicyNote(P);
   if (oldVault) ui.say(oldVault);
-  if (existsSync(P(POLICY))) throw new NotReady('there is a policy at /etc/angelia-secrets/policy.yaml, but no table at /etc/angelia/routing.yaml: a setup by hand is not finished. Finish it with docs/linux-guide.md, or move the policy away');
+  // The setup makes a unit with this name. One that is there can have settings that it does not know, so it does not touch it.
+  if (await isUnit(c, 'is-active') || await isUnit(c, 'is-enabled')) {
+    throw new NotReady('Angelia is already a system service here (the unit angelia.service, see it with: systemctl cat angelia), and there is no table at /etc/angelia/routing.yaml, so this setup did not make it. '
+      + `The setup can only start from Angelia as the service of the user "${USER}". Either go back to that: as root "systemctl disable --now angelia", move the file of the unit away, "systemctl daemon-reload", then as the user "${USER}" "angelia service install", and run the setup again. `
+      + 'Or keep your unit and do the steps of docs/linux-guide.md by hand');
+  }
+  if (existsSync(P(POLICY))) {
+    throw new NotReady(`there are rules at ${POLICY}, but no table at ${etcTable}: a setup by hand is not finished. To let this setup do it, move the rules away and run it again (it writes new rules, and it uses a vault that is there): `
+      + `mv ${POLICY} ${POLICY}.old   To finish it by hand, go on at step 3 of docs/linux-guide.md`);
+  }
   if (existsSync(P(VAULT)) && !hasVault(P)) throw new NotReady(`there is a folder ${VAULT} without a vault that this setup knows. It can hold an older vault with entries (vault.enc). Look at it. If you do not need it here, move the whole folder away, and keep it`);
 
   // Root installs this version, and the user's own program names it: only a plain release number counts.
@@ -153,6 +162,9 @@ export async function setUpLinux(o) {
   if (!versionAtLeast(version, MIN_ANGELIA)) throw new NotReady(`Angelia ${version} is too old. Run as the user "${USER}": angelia update`);
   const status = await statusNow();
   if (!status || !isAlive(Number(status.pid))) throw new NotReady('Angelia does not run. Start it first, and send it a message to see that it answers');
+  if (!await isUserUnit(c, 'is-active')) {
+    throw new NotReady(`Angelia runs, but not as the service of the user "${USER}", and the setup could not bring it back the way it runs now. Stop it, run as the user "${USER}": angelia service install, then run the setup again`);
+  }
   if (status.config && status.config !== homeTable) throw new NotReady(`Angelia uses the table ${status.config}, and this setup knows only ${homeTable}`);
   const checked = await readAsUser(homeTable);
   if (checked === null) throw new NotReady(`${homeTable} cannot be read`);
@@ -249,6 +261,11 @@ function lastWords(ui, profiles, existing, facts) {
 }
 
 // ---- checks and questions ----
+
+/** `what`: "is-active" or "is-enabled", of Angelia as a system service. */
+const isUnit = async ({ sys }, what) => (await sys('/usr/bin/systemctl', [what, '--quiet', 'angelia.service'])).code === 0;
+/** The same of Angelia as the service of its user. */
+const isUserUnit = async ({ asUser }, what) => (await asUser('/usr/bin/systemctl', ['--user', what, '--quiet', 'angelia.service'])).code === 0;
 
 /** Read by a node of the user: this runs the user's own Angelia, which root must not do. */
 async function readFacts({ asUser, homeTable }, text) {
@@ -555,9 +572,10 @@ async function installPlaywright({ P, must, asUser, who }, journal) {
   await must(daemon, ['run', `${dir}/bin/pip`, 'install', '--require-hashes', '--no-deps', '--only-binary', ':all:', '-r', PLAYWRIGHT], { timeoutMs: LONG });
 }
 
-async function changeService({ o, ui, P, must, statusNow }, journal, oldPid) {
+async function changeService(c, journal, oldPid) {
+  const { o, ui, P, must, statusNow } = c;
   if (!await ui.yes('Change to the new service now? It ends the answers that your agents write at this moment. With "no", I put everything back.')) throw new Stopped();
-  journal.add({ op: 'service' });
+  journal.add({ op: 'service', user: await isUserUnit(c, 'is-active') });
   await must(P('/usr/local/sbin/angelia-daemon'), ['on'], { timeoutMs: 180_000 });
   await waitForPluginNow({ o, statusNow, oldPid });
   return 'Angelia runs as a system service, with the plugin, and the vault is open';
@@ -576,7 +594,8 @@ async function waitForPluginNow({ o, statusNow, oldPid }) {
 // ---- the undo ----
 
 /** @param {any} c @param {{ cli: any, accept: (journal: Journal) => Promise<any> }} back the Angelia whose table counts after the undo */
-function undoPlan({ P, sys, must, asUser, readAsUser, writeAsUser, homeTable, etcTable }, { cli, accept }) {
+function undoPlan(c, { cli, accept }) {
+  const { P, sys, must, asUser, readAsUser, writeAsUser, homeTable, etcTable } = c;
   const find = (journal, name) => journal.data.ops.find((x) => x.op === name);
   /** Is the vault worth keeping: does it hold more than the setup made? */
   const isUsed = (op) => {
@@ -642,7 +661,9 @@ function undoPlan({ P, sys, must, asUser, readAsUser, writeAsUser, homeTable, et
     after: async (journal) => {
       const accepted = find(journal, 'accept');
       if (accepted && !journal.data.unaccepted) await cli.compile({ also: accepted.compiled });
-      if (find(journal, 'service')) await asUser('/usr/bin/systemctl', ['--user', 'restart', 'angelia'], { timeoutMs: 180_000 });
+      const service = find(journal, 'service');
+      // Only a service that ran before: else this would be a second daemon. An older journal does not say it.
+      if (service && (service.user ?? (await isUserUnit(c, 'is-active') || await isUserUnit(c, 'is-enabled')))) await asUser('/usr/bin/systemctl', ['--user', 'restart', 'angelia'], { timeoutMs: 180_000 });
       if (find(journal, 'restart')) await must('/usr/bin/systemctl', ['restart', 'angelia'], { timeoutMs: 180_000 });
     },
   };
@@ -655,7 +676,7 @@ const BROKER_ITEMS = ['package.json', 'bin', 'src', 'vendor', 'deploy/linux'];
 async function updateLinux({ c, backup, undoRun, now, signal }) {
   const { o, ui, P, must, sys, who, etcTable, statusNow } = c;
   const entry = yamlOf(P).parse(readFileSync(P(etcTable), 'utf8'))?.plugins?.[PLUGIN_ID];
-  if (!entry) throw new NotReady(`${etcTable} has no secrets plugin: a setup by hand is not finished. Finish it with docs/linux-guide.md`);
+  if (!entry) throw new NotReady(`${etcTable} has no secrets plugin: a setup by hand is not finished. Go on at step 3 of docs/linux-guide.md`);
   if (entry === false || entry.enabled === false) throw new NotReady(`the secrets plugin is turned off in ${etcTable}. Turn it on, then run the setup again`);
   const running = await sys('/usr/bin/systemctl', ['is-active', '--quiet', 'angelia.service']);
   if (running.code !== 0) throw new NotReady('the service "angelia" does not run. Look at: systemctl status angelia');
