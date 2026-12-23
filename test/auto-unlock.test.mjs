@@ -129,12 +129,22 @@ test('auto-unlock on: warning and form, then the item, the policy, and a start t
   clean(h, PASS, 'wrong-password');
 });
 
+test('no vault file: /secret unlock makes none, and its form says how to make one', async (t) => {
+  const h = await start(t);
+  rmSync(h.vaultPath);
+  const r = await submit(linkIn(await h.secret('unlock')), PASS);
+  assert.equal(r.status, 409);
+  assert.match(r.error, /Nothing was created[^]*No vault yet\? The setup makes one, or a KeePass app: see "No vault file yet" in the README/);
+  assert.equal(existsSync(h.vaultPath), false);
+  assert.match(readFileSync(new URL('../README.md', import.meta.url), 'utf8'), /\*\*No vault file yet,[^]*KDBX 4/);
+});
+
 test('auto-unlock off: the item goes, then the keys; the vault stays as it is; again is fine', async (t) => {
   const h = await start(t, { item: NAMED, stored: PASS });
   h.put({ service: NAMED.service, account: 'another' }, 'x');
   assert.match(await h.secret('auto-unlock'), /: on,/, 'an existing install stays on');
   const link = linkIn(await h.secret('auto-unlock on'));
-  assert.match(await h.secret('auto-unlock off'), /^Auto-unlock is off\. .*no longer in your Keychain.*stays open now\.$/);
+  assert.match(await h.secret('auto-unlock off'), /^Auto-unlock is off\. .*no longer in your Keychain.*stays open now\. A program that already read the password still has it: if in doubt, change the password of the vault\.$/);
   assert.deepEqual(Object.keys(h.items()), [`${NAMED.service}/another`], 'only this service and account');
   assert.equal(h.vault().keychain_service, undefined);
   assert.equal(h.vault().keychain_readable_by_same_user, undefined);

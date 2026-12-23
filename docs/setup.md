@@ -29,6 +29,12 @@ The setup checks the computer and tests that your phone gets a page. It asks whi
 - **`--undo` on a server** goes back to the routing table in the home of `angelia`. It lists what changes in that table and asks before it accepts it: an agent without a sandbox could have changed that file. If you changed `/etc/angelia/routing.yaml` or the rules after the setup, your file is kept next to the old place as `....kept-<time>`, and the last lines say what to copy.
 - **Update:** `git pull` in the clone, then the same command. It renews only the code. Your rules stay as they are.
 
+**After an update from an older version**, check these:
+
+- **No approval messages?** They now go only to a direct chat of an owner. A group is refused, and so is a chat that is not in `owners`. WhatsApp has two ids for one person (a phone number, and one that ends in `@lid`), so your own chat can look like a stranger's. `/secret status` says it, with the `approval_chat` line to write.
+- **A vault entry with another port than 443** in its address (`https://nas.example:8443`) fits no login page any more. If the login page is on the standard port, take the port out of the entry.
+- **A key with no value in the policy** (`read_only:`, `require_2fa_for_new_set:`, or `default:` and `money:` under `approval_levels`) now stops the start with an error that names it. Give it a value, or delete the line.
+
 **What you decide**
 
 - **A profile that may log in gets ALL logins in the vault.** You still say yes to each login.

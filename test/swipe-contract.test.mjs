@@ -15,9 +15,9 @@ const OWNER = `whatsapp:${OWNER_ID}`;
 const pause = (ms) => new Promise((r) => { setTimeout(r, ms); });
 const until = async (ok) => { for (let n = 0; n < 400 && !ok(); n++) await pause(5); assert.ok(ok(), String(ok)); };
 
-async function plugin(t, { features = ['reply-handler'], send = null, limits = {}, profile = {} } = {}) {
+async function plugin(t, { features = ['reply-handler'], send = null, limits = {}, profile = {}, approvalChat = OWNER } = {}) {
   const dir = makeTempDir(t);
-  const h = { sent: [], asked: [], logs: [], notices: [], approve: async () => [200, { ok: true, status: 'approved' }], n: 0 };
+  const h = { sent: [], asked: [], logs: [], notices: [], approve: async () => [200, { ok: true, status: 'approved' }], n: 0, asks: 0 };
   const server = createServer(async (req, res) => {
     let raw = '';
     for await (const c of req) raw += c;
@@ -30,12 +30,13 @@ async function plugin(t, { features = ['reply-handler'], send = null, limits = {
       h.asked.push(body);
       out = await h.approve(body);
     } else if (req.url === '/request') out = [202, { ok: true }];
+    else if (req.url === '/run') out = [202, { ok: true, status: 'approval_required', approvalId: body.approvalId }];
     if (!out) { req.socket.destroy(); return; }
     res.writeHead(out[0], { 'content-type': 'application/json' }).end(JSON.stringify(out[1]));
   });
   const agent_socket = join(dir, 'b.sock');
   await new Promise((r) => { server.listen(agent_socket, () => r(undefined)); });
-  const config = { mode: 'broker', agent_socket, approval_chat: OWNER, owners: [OWNER] };
+  const config = { mode: 'broker', agent_socket, ...(approvalChat ? { approval_chat: approvalChat } : {}), owners: [OWNER] };
   const cfg = { plugins: { secrets: { enabled: true, config } }, profiles: { home: profile }, routes: [{ platform: 'whatsapp', chat: OWNER_ID, profile: 'home' }] };
   h.cfg = cfg;
   registerWithTestOverridesForTests({
@@ -52,7 +53,7 @@ async function plugin(t, { features = ['reply-handler'], send = null, limits = {
   t.after(async () => { await h.stop(); server.closeAllConnections(); server.close(); });
   h.ask = async (code = 'AAAA-BBBB-CCCC-DDDD', { left = 300_000, required = ['ask'], choices = 0 } = {}) => {
     const texts = renderApproval({ kind: 'action', profile: 'ops', action: 'a', required, satisfied: [], code: required.includes('ask') ? code : null, choices, verifyUrl: 'https://box.example/2fa/x', ttlMs: 300_000, view: { type: 'login', host: 'site.example', entries: [], page: null } });
-    h.notices.push({ id: `n${Math.random()}`, text: `${texts.en.body}\n${texts.en.code}`, reply: { code: required.includes('ask-2fa') ? null : code, choices, expiresAt: Date.now() + left, texts } });
+    h.notices.push({ id: `n${Math.random()}`, approvalId: `a${++h.asks}`, text: `${texts.en.body}\n${texts.en.code}`, reply: { code: required.includes('ask-2fa') ? null : code, choices, expiresAt: Date.now() + left, texts } });
     await h.flush();
     return `m${h.n}`;
   };
@@ -215,6 +216,32 @@ test('a send that failed part way is not sent again as a second text', async (t)
   await h.flush();
   assert.equal(h.sent.length, 1);
   assert.equal(h.notices.length, 0);
+});
+
+test('each way in which no message goes out is told to the agent, until one does', async (t) => {
+  const run = async (h) => {
+    let got;
+    await h['/plugins/secrets/run'].handler({ who: { kind: 'chat', key: OWNER }, token: 'x', body: { action: 'a', approvalId: `a${h.asks}` }, json: (json, status) => { got = { ...json, status }; } });
+    return got;
+  };
+  let down = true;
+  const h = await plugin(t, { send: async () => { if (down) throw new Error('whatsapp: not connected'); } });
+  await h.ask();
+  const lost = await run(h);
+  assert.equal(lost.status, 409, 'the send failed');
+  assert.match(lost.error, /the owner was not asked[^]*could not be sent/);
+  down = false;
+  assert.equal((await run(h)).status, 202, 'the next try went out');
+  await h.ask(undefined, { left: -1 });
+  assert.equal(h.sent.length, 1);
+  assert.equal((await run(h)).status, 409, 'it ended before its message went out');
+
+  const none = await plugin(t, { approvalChat: null });
+  await none.ask();
+  const r = await run(none);
+  assert.equal(r.status, 409, 'no approval chat at all');
+  assert.match(r.error, /approval_chat is not set to a chat/);
+  assert.equal(none.logs.filter((l) => /messages are not sent/.test(l)).length, 1);
 });
 
 test('swipeProblem: one plain reason for each case', () => {

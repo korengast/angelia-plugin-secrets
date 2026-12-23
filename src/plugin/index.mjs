@@ -299,6 +299,8 @@ function registerImpl(api, testOverrides) {
   // the other one.
   const ownerChats = new Set();
   let lastChatProblem = null;
+  /** The owner heard, since the start, that approval messages are off. */
+  let offTold = false;
   /** Requests whose message was not sent, so that the caller hears it: nobody can approve them. */
   const unsentRequests = new Set();
 
@@ -309,6 +311,13 @@ function registerImpl(api, testOverrides) {
     if (isUnknownLidChat(chat, owners)) return null;
     const why = approvalChatProblem(chat, owners);
     return why && !(ownerChats.has(chat) && approvalChatProblem(chat, [chat]) === null) ? `approval_chat ${why}` : null;
+  }
+
+  /** What the owner has to write so that messages come to the chat of this command. `why`: from noticesOff. */
+  function noticesOffHelp(why, ctx) {
+    const owners = effectiveOwners(api.cfg, pluginCfg.owners);
+    const chat = [ctx.key, ownerIdFromInbound(ctx.inbound)].find((k) => isUnknownLidChat(k, owners) || approvalChatProblem(k, owners) === null);
+    return `${why}. To correct it, write this in the routing table under plugins.secrets.config: approval_chat: "${chat ?? 'your own direct chat, as in owners'}". Then run angelia accept, and send /restart.`;
   }
 
   /** The answer for a request that waits for an approval nobody was asked for; null when all is well. */
@@ -345,29 +354,37 @@ function registerImpl(api, testOverrides) {
     }
   }
 
-  /** `notice`: a text, or a broker notice; its `reply` part (an approval request) is for this daemon only. */
+  /**
+   * `notice`: a text, or a broker notice; its `reply` part (an approval request) is for this daemon only.
+   * @returns {Promise<boolean>} false: it stays at the broker for another try
+   */
   async function sendNoticeToOwner(notice) {
     const item = typeof notice === 'string' ? { text: notice } : notice;
-    if (item.reply?.expiresAt && Date.now() >= item.reply.expiresAt) {
-      api.log?.('an approval request ended before its message could go out; it was not sent');
-      return true;
+    const ended = Boolean(item.reply?.expiresAt) && Date.now() >= item.reply.expiresAt;
+    if (ended) api.log?.('an approval request ended before its message could go out; it was not sent');
+    const sent = !ended && await deliverNotice(item);
+    // The one place that knows it, for each way in which nothing went out.
+    if (item.approvalId) {
+      if (sent) unsentRequests.delete(item.approvalId);
+      else unsentRequests.add(item.approvalId);
+      if (unsentRequests.size > 256) unsentRequests.delete(unsentRequests.values().next().value);
     }
-    const targetChat = approvalChatOf(api.cfg);
-    if (!runtimeRef || typeof targetChat !== 'string' || !targetChat) {
-      api.log?.('dropped secrets notice: runtime sender or approval_chat is unavailable (refusing LLM notifyOwner fallback)');
+    return sent || ended;
+  }
+
+  /** @returns {Promise<boolean>} did it go out? */
+  async function deliverNotice(item) {
+    if (!runtimeRef) {
+      api.log?.('dropped secrets notice: runtime sender is unavailable (refusing LLM notifyOwner fallback)');
       return false;
     }
+    const targetChat = approvalChatOf(api.cfg);
     const problem = noticesOff(api.cfg);
     if (problem !== lastChatProblem) {
       lastChatProblem = problem;
       if (problem) api.log?.(`secrets messages are not sent: ${problem}`);
     }
-    if (problem) {
-      if (item.approvalId) unsentRequests.add(item.approvalId);
-      if (unsentRequests.size > 256) unsentRequests.delete(unsentRequests.values().next().value);
-      return false;
-    }
-    if (item.approvalId) unsentRequests.delete(item.approvalId);
+    if (problem) return false;
     try {
       const lang = langForChatKey(api.cfg, targetChat);
       if (!item.reply?.texts) {
@@ -423,8 +440,6 @@ function registerImpl(api, testOverrides) {
 
   async function flushBrokerNotices() {
     if (mode !== 'broker' || !runtimeRef || noticePollInFlight) return;
-    const targetChat = approvalChatOf(api.cfg);
-    if (typeof targetChat !== 'string' || !targetChat) return;
     noticePollInFlight = true;
     try {
       const c = await ensureClient();
@@ -578,6 +593,7 @@ function registerImpl(api, testOverrides) {
       keyfilePath: policy.vault.keyfile ?? join(localStateDir, 'vault.key'),
       autoRelockMinutes: policy.vault.auto_relock_minutes,
       allowCreate: policy.vault.sync?.kind !== 'gdrive',
+      missingVaultHelp: '. No vault yet? The setup makes one, or a KeePass app: see "No vault file yet" in the README of the plugin',
       onLock: () => localSync?.clearTokenCache?.(),
       workspaceDirs,
     });
@@ -1087,14 +1103,17 @@ function registerImpl(api, testOverrides) {
     description: 'Manage broker secrets and approvals (instance-owner DMs only)',
     ownerOnly: true,
     timeoutMs: 25_000,
-    async run(ctx) {
+    async run(inCtx) {
+      let ctx = inCtx;
       const cfg = api.cfg;
       const effectiveCfg = ctx.config ?? pluginCfg;
       if (!isInstanceOwnerDm(ctx, cfg, effectiveCfg.owners)) {
         await ctx.reply('Permission denied: /secret is restricted to instance owners in private DM chats.');
         return;
       }
+      const offBefore = noticesOff(cfg);
       ownerChats.add(ctx.key);
+      const offNow = noticesOff(cfg);
 
       const tokens = splitTokens(ctx.args);
       if (tokens.some((t) => t.toLowerCase().startsWith('via:tty'))) {
@@ -1104,6 +1123,19 @@ function registerImpl(api, testOverrides) {
 
       const sub = (tokens[0] ?? 'status').toLowerCase();
       const ownerId = ownerIdFromInbound(ctx.inbound);
+
+      if (offBefore && !offTold) {
+        const line = offNow
+          ? `Warning: approval messages are not sent: ${noticesOffHelp(offNow, ctx)}`
+          : `Note: approval messages were not sent before this command, and will stop again at the next restart: ${noticesOffHelp(offBefore, ctx)}`;
+        // The status says the first one itself, each time.
+        const add = !(offNow && sub === 'status');
+        ctx = Object.create(inCtx, { reply: { value: (text) => {
+          const first = add && !offTold;
+          offTold = true;
+          return inCtx.reply(first ? `${text}\n\n${line}` : text);
+        } } });
+      }
 
       try {
         if (sub === 'auto-unlock' && !canAutoUnlock) {
@@ -1151,7 +1183,7 @@ function registerImpl(api, testOverrides) {
           const noSwipe = swipesOff(api.cfg);
           if (noSwipe) lines.push(`Note: ${noSwipe}.`);
           const off = noticesOff(api.cfg);
-          if (off) lines.push(`Warning: approval messages are not sent: ${off}.`);
+          if (off) lines.push(`Warning: approval messages are not sent: ${noticesOffHelp(off, ctx)}`);
           await ctx.reply(lines.join('\n'));
           return;
         }
@@ -1427,7 +1459,7 @@ function registerImpl(api, testOverrides) {
               return;
             }
             await ctx.reply(res.json.changed
-              ? `Auto-unlock is off. The vault password is no longer in your Keychain, so send /secret unlock after each restart. The vault stays ${res.json.unlocked ? 'open' : 'locked'} now.`
+              ? `Auto-unlock is off. The vault password is no longer in your Keychain, so send /secret unlock after each restart. The vault stays ${res.json.unlocked ? 'open' : 'locked'} now. A program that already read the password still has it: if in doubt, change the password of the vault.`
               : 'Auto-unlock is off already, and its password is not in your Keychain.');
             return;
           }

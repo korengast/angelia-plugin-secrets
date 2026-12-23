@@ -643,6 +643,30 @@ test('a group or a stranger as approval chat: nothing is sent there, and the req
   }
 });
 
+test('approval messages are off: the first answer to the owner says why and what to write, once per start, and that works', async (t) => {
+  const line = (s) => /approval_chat: "([^"]+)"\. Then run angelia accept, and send \/restart\./.exec(s)?.[1];
+  const h = await plugin(t, { approvalChat: 'whatsapp:123@g.us' });
+  const first = await h.command_('pages');
+  assert.match(first, /^No approved login pages[^]*\n\nWarning: approval messages are not sent: approval_chat must be an owner DM chat, not a group/);
+  assert.doesNotMatch(await h.command_('pages'), /approval messages/);
+  assert.equal((await h.command_('status')).match(/approval messages are not sent/g)?.length, 1, 'the status says it each time');
+  const chat = line(first);
+  const good = await plugin(t, { approvalChat: chat });
+  assert.equal((await good.run({ waitMs: undefined })).http, 202, 'what it says to write works');
+  assert.doesNotMatch(await good.command_('pages'), /approval messages/);
+
+  // From the approval chat itself: on from now, and off again after a restart.
+  const own = 'whatsapp:10000000088';
+  const m = await plugin(t, { approvalChat: own });
+  const said = [];
+  const cmd = () => m.command.run({ args: 'pages', isOwner: true, key: own, reply: async (x) => { said.push(x); }, inbound: { platform: 'whatsapp', chat: '10000000088@s.whatsapp.net', sender: `${OWNER_ID}@s.whatsapp.net`, isGroup: false } });
+  await cmd();
+  await cmd();
+  assert.match(said[0], /Note: approval messages were not sent before this command, and will stop again at the next restart: approval_chat is not listed/);
+  assert.equal((await (await plugin(t, { approvalChat: line(said[0]) })).run({ waitMs: undefined })).http, 202);
+  assert.doesNotMatch(said[1], /approval messages/);
+});
+
 test('a private @lid chat and an owner written as a number: the message goes there, and only the owner can answer it', async (t) => {
   const lid = 'whatsapp:10000000077@lid';
   const h = await plugin(t, { approvalChat: lid });

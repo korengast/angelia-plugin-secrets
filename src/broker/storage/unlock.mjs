@@ -10,6 +10,8 @@ export class UnlockManager {
   #keyfilePath;
   #autoRelockMs;
   #allowCreate;
+  /** The end of the error for a missing file: how to make one, where no terminal command can. */
+  #missingVaultHelp;
   #setTimeoutFn;
   #clearTimeoutFn;
   #allowedOwnerUids;
@@ -28,6 +30,7 @@ export class UnlockManager {
     keyfilePath,
     autoRelockMinutes = 0,
     allowCreate = true,
+    missingVaultHelp = '',
     onLock = null,
     setTimeoutFn = setTimeout,
     clearTimeoutFn = clearTimeout,
@@ -49,6 +52,7 @@ export class UnlockManager {
     this.#autoRelockMs = autoRelockMinutes > 0 ? autoRelockMinutes * 60_000 : 0;
     // A read-only vault is never created (nor its unattended keyfile).
     this.#allowCreate = allowCreate !== false && vault?.readOnly !== true;
+    this.#missingVaultHelp = missingVaultHelp;
     this.#onLock = typeof onLock === 'function' ? onLock : null;
     this.#setTimeoutFn = setTimeoutFn;
     this.#clearTimeoutFn = clearTimeoutFn;
@@ -165,7 +169,7 @@ export class UnlockManager {
           ? `read-only vault file does not exist (${this.#vault.path}); a read-only vault is never created`
           : !this.#allowCreate
             ? `vault file does not exist and auto-creation is disabled for synced vaults (${this.#vault.path}); run rebootstrap or restore remote vault`
-            : `vault file does not exist: ${this.#vault.path}. Nothing was created. Check vault.path in the policy, and that its disk is there`;
+            : `vault file does not exist: ${this.#vault.path}. Nothing was created. Check vault.path in the policy, and that its disk is there${this.#missingVaultHelp}`;
         throw Object.assign(new Error(text), { status: 409, vaultMissing: true });
       }
       this.#notifiedLocked = false;
