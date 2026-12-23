@@ -292,7 +292,7 @@ function registerImpl(api, testOverrides) {
 
   /** The answer for a request that waits for an approval nobody was asked for; null when all is well. */
   function unsentAnswer(res) {
-    if (!unsentRequests.has(res.json?.approvalId)) return null;
+    if (!/^approval_(?:required|pending)$/.test(res.json?.status) || !unsentRequests.has(res.json.approvalId)) return null;
     const why = noticesOff(api.cfg);
     return { status: 409, json: { ok: false, error: `the owner was not asked, so nobody can approve this: ${why
       ? `${why}. The owner must correct approval_chat or owners of the secrets plugin (if it is the owner's own direct chat, one /secret status from there is enough until the next restart)`
