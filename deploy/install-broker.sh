@@ -598,6 +598,7 @@ fi
 
 # An older policy keeps its vault in the old format. Nothing here changes a policy or a vault, so say it.
 say_old_vault() {
+  # shellcheck disable=SC2016
   local code='const [src, file, shown, newVault] = process.argv.slice(1); const m = await import(`${src}/src/setup/old-vault.mjs`); const note = m.oldVaultNote({ file, shown, newVault, builtin: true }); if (note) console.log(`\n${note}`);'
   "$NODE_BIN" --input-type=module -e "$code" -- "$SOURCE_DIR" "$(dest_path "$ETC_DIR/policy.yaml")" "$ETC_DIR/policy.yaml" "$STATE_DIR/vault.kdbx" || true
 }
