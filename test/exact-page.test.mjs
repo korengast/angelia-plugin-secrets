@@ -123,6 +123,17 @@ test('page for the message: full host and path, parameters counted, other hosts 
     '?next=https://site.example@evil.example/', '?next=https://site.example%2540evil.example/', '?next=https://EVIL.example', '?next=https://evil%25E3%2580%2582example/', '?next=https://site.example/?u=https://evil.example/',
     '?next=myapp://evil.example/x', '?next=%zz//evil.example', '#https://evil.example/', '#/x?next=//evil.example/a', '?next=https://evil.example,site',
   ]) assert.ok(to(q).includes('evil.example'), `${q}: ${to(q)}`);
+  // Forms without a scheme, that a site puts behind "https://" or behind its own name, and other forms of the letters.
+  for (const q of [
+    '?next=@evil.example', '?next=.evil.example', '?next=:x@evil.example/', '?next=evil.example.', '?next=https://evil.example./', '?next=%20evil.example', '?next=%E2%80%AEevil.example', '?next=evil%E2%80%8B.example/x', '?next=//evil%C2%AD.example',
+    '?next=evil%E3%80%82example', '?next=evil%EF%BC%8Eexample', '?next=evil%EF%BD%A1example', '?next=%EF%BD%85vil.example', '#next=evil.example', '#/login?next=evil.example', '#a=1&next=@evil.example', '?next=/login%3Fnext%3Devil.example', '?evil.example',
+  ]) assert.ok(to(q).includes('evil.example'), `${q}: ${to(q)}`);
+  assert.ok(show('https://site.example/login;next=evil.example').hosts.includes('evil.example'));
+  assert.deepEqual(to('?next=2130706433'), ['127.0.0.1']);
+  assert.deepEqual(to('?next=0x7f000001/x'), ['127.0.0.1']);
+  assert.deepEqual(to('?next=203.0.113.7'), ['203.0.113.7']);
+  assert.deepEqual(to('?next=%D0%B5vil.example'), ['xn--vil-qdd.example'], 'a letter that only looks like e');
+  for (const q of ['?next=1', '?id=2130706433', '?ts=1766500000', '?v=1.2', '?next=site.example.', '#client_id=app.evil.example', '#mail=me@evil.example', '#section.one', '?next=.', '?next=@']) assert.deepEqual(to(q), [], q);
   assert.ok(show('https://site.example/out/https://evil.example/').hosts.includes('evil.example'));
   assert.ok(show('https://site.example//evil.example/').hosts.includes('evil.example'));
   assert.deepEqual(to('?next=https://3232235777/'), ['192.168.1.1']);

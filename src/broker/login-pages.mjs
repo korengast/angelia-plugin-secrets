@@ -146,12 +146,41 @@ function decodeAll(s) {
   return null;
 }
 
-/** Host names that a text can send a browser to, and whether it holds an address that cannot be read. */
-function hostsIn(raw, bare, isTopLevel) {
+// Names of parameters that say where to go next: only there can a plain number be an address (2130706433 is 127.0.0.1).
+const REDIRECT_NAME = /next|continue|redir|return|ur[il]|goto|target|dest|forward|callback|relaystate|service|^(?:to|r|u)$/i;
+const NUMBER = '(?:0x[0-9a-f]+|[0-9]+)';
+const NUMBER_HOST = new RegExp(`^${NUMBER}(?:\\.${NUMBER}){0,3}$`, 'i');
+
+/**
+ * The host of a value without "https://" that some sites put behind it, or null: "evil.example/x". Also behind the
+ * name of the site itself, where ".evil.example" and "@evil.example" lead away from it.
+ */
+function bareHost(value, name, isTopLevel) {
+  const s = value.trim().replace(/^(?:[.@]+|:[^/\\?#@]*@)/, '');
+  const h = /^([\p{L}\p{M}\p{N}_-]+(?:\.[\p{L}\p{M}\p{N}_-]+)*)\.*(?::[0-9]+)?(?=$|[/\\?#])/u.exec(s)?.[1];
+  if (!h) return null;
+  const parts = h.split('.').length;
+  const number = NUMBER_HOST.test(h);
+  // A small number is a page or a count, and "1.2" a version.
+  if (number ? parts < 4 && !(REDIRECT_NAME.test(name) && (parts > 1 || Number(h) >= 2 ** 24)) : parts < 2) return null;
+  try {
+    const { hostname } = new URL(`https://${h}`);
+    return number || isTopLevel(hostname.slice(hostname.lastIndexOf('.') + 1)) ? hostname : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Host names that a text can send a browser to, and whether it holds an address that cannot be read. `name`: the
+ * text is the value of this parameter; null: it is no value.
+ */
+function hostsIn(raw, name, isTopLevel) {
   const text = decodeAll(raw);
   if (text === null) return { hosts: [], unread: true };
-  // A browser drops these characters inside an address.
-  const v = text.replace(/[\t\r\n]/g, '');
+  // As a browser reads an address: other forms of the letters and the dot are the plain ones, and tabs, line ends
+  // and invisible characters are not there.
+  const v = text.normalize('NFKC').replace(/[\t\r\n\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, '').replaceAll('\u3002', '.');
   const hosts = [];
   let unread = false;
   const add = (authority, scheme) => {
@@ -159,6 +188,7 @@ function hostsIn(raw, bare, isTopLevel) {
     try {
       h = new URL(`https://${h}`).hostname;
     } catch { /* judged below */ }
+    h = h.replace(/\.+$/, '');
     if (HOST_CHARS.test(h)) {
       // "//" without a scheme and with no dot after it is only a double slash.
       if (scheme || /[.:]/.test(h)) hosts.push(h);
@@ -170,19 +200,27 @@ function hostsIn(raw, bare, isTopLevel) {
     if (scheme && pieces.length === 0) unread = true;
   };
   for (const m of v.matchAll(/((?:https?:)?[/\\]{2,}|https?:[/\\]?)(?=([^/\\?#]*))/gi)) if (m[2]) add(m[2], /^h/i.test(m[1]) || v.slice(0, m.index).endsWith(':'));
-  // "next=evil.example/x": no scheme, but some sites add one.
-  const plain = bare ? /^([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::[0-9]+)?(?=$|[/\\?#])/i.exec(v) : null;
-  if (plain && isTopLevel(plain[1].slice(plain[1].lastIndexOf('.') + 1))) add(plain[0], true);
+  // "next=evil.example/x": no scheme, but some sites add one. Also in a list of names and values inside this text.
+  const values = name === null ? [] : [[name, v]];
+  for (const part of v.split(/[?&;#]/)) {
+    const k = part.indexOf('=');
+    if (k > 0) values.push([part.slice(0, k), part.slice(k + 1)]);
+  }
+  for (const [n, value] of values) {
+    // A client id is often a host name, and only names the app that asks.
+    const h = /(?:^|[/])client_id$/.test(n) ? null : bareHost(value, n, isTopLevel);
+    if (h) hosts.push(h);
+  }
   return { hosts, unread };
 }
 
 /** Other hosts than the page's own that its path, parameters or part after # name. `isTopLevel`: is this a real last label ("com")? */
 export function otherHosts(page, isTopLevel = (_label) => true) {
-  const own = page.host.replace(/^www\./, '');
+  const own = page.host.replace(/^www\./, '').replace(/\.+$/, '');
   const found = new Set();
   let unread = false;
-  const look = (raw, bare = false) => {
-    const r = hostsIn(raw, bare, isTopLevel);
+  const look = (raw, name = null) => {
+    const r = hostsIn(raw, name, isTopLevel);
     unread ||= r.unread;
     for (const h of r.hosts) if (h.replace(/^www\./, '') !== own) found.add(h);
   };
@@ -190,9 +228,9 @@ export function otherHosts(page, isTopLevel = (_label) => true) {
   // Two slashes at the start of the path: some sites send on to that "host".
   if (/^[/\\]{2}/.test(page.path)) look(page.path);
   for (const p of page.params) {
-    look(p.name);
-    // A client id is often a host name, and only names the app that asks.
-    if (p.value !== null) look(p.value, p.name !== 'client_id');
+    // "?evil.example", without a name, is a value too.
+    look(p.name, p.value === null ? '' : null);
+    if (p.value !== null) look(p.value, p.name);
   }
   look(page.fragment.slice(1));
   return { hosts: [...found], unread };

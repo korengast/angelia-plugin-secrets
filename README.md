@@ -89,7 +89,7 @@ actions:
     entry_arg: 0
     tab_arg: 1
     host_arg: 2
-    secrets: ["$ENTRY#UserName?", "$ENTRY#Password", "$ENTRY#URL", "$ENTRY#AngeliaPage?"]
+    secrets: ["$ENTRY#UserName?", "$ENTRY#Password", "$ENTRY#URL", "$ENTRY#AngeliaPage?", "$ENTRY#AngeliaAliases?"]
     inject: stdin
     allow_args: ["[^\\x00-\\x1f#]{1,128}"]
     approval: [ask]
@@ -99,7 +99,7 @@ actions:
     entry_arg: 0
     tab_arg: 1
     host_arg: 2
-    secrets: ["$ENTRY#URL", "$ENTRY#AngeliaPage?", "$ENTRY#otp?", "$ENTRY#TimeOtp-Secret-Base32?", "$ENTRY#TimeOtp-Length?", "$ENTRY#TimeOtp-Period?", "$ENTRY#TimeOtp-Algorithm?"]
+    secrets: ["$ENTRY#URL", "$ENTRY#AngeliaPage?", "$ENTRY#AngeliaAliases?", "$ENTRY#otp?", "$ENTRY#TimeOtp-Secret-Base32?", "$ENTRY#TimeOtp-Length?", "$ENTRY#TimeOtp-Period?", "$ENTRY#TimeOtp-Algorithm?"]
     inject: stdin
     allow_args: ["[^\\x00-\\x1f#]{1,128}"]
     approval: [ask]
@@ -145,7 +145,7 @@ Swipe and answer yes or no (5 minutes)
 ```
 
 - **What it says:** which profile asks, the site, the entry, the page, what the yes opens and for how long, and when the request ends. The site name comes from the host of the page, never from the vault entry. The user name shows only when several entries have that title.
-- **One warning line**, only when there is a reason: a new page (full host and path); another host in the path, a parameter or the part after `#` (also encoded, or without `https://`), by name; the number of parameters not shown; the part after `#`; an old login script that does not check the page; a bank site at a weaker level that you set. On macOS a random-looking part of an address shows as `[random text, N characters]`. Text from the vault or an address is on one line, between isolates, and an address is in a code span.
+- **One warning line**, only when there is a reason: a new page (full host and path); another host in the path, a parameter or the part after `#` (also percent-encoded, or without `https://`), by name (a target in another code, such as base64, cannot be seen); the number of parameters not shown; the part after `#`; an old login script that does not check the page; a bank site at a weaker level that you set. On macOS a random-looking part of an address shows as `[random text, N characters]`. Text from the vault or an address is on one line, between isolates, and an address is in a code span.
 - **Arguments.** Those that the message shows in another form (entry, tab, host, address) are left out. Any other argument stays, below the lines of the broker and marked as text from the agent: for a plain action they are the only description of what you approve. After the site host, an action with `tab_arg` takes only box ids (`e12`) or `-`; the broker refuses the rest.
 - **In the audit log instead** (field `request` of the row with the verdict `approval_required`): all arguments, the page id, the approval id and the parameters. A random-looking value, a value under a name such as `token`, `code` or `password`, and a login inside an address are masked.
 - **Swipe to answer.** Reply to that message with `yes` or `no` (`כן` or `לא`); with a number (`yes 2`) when several entries fit. It counts only as a reply to the message itself, found by its id, from a configured owner, in the private approval chat, once, before the request ends. A plain "yes" without a swipe, a quote, a file, or any other text approves nothing. Every such reply of an owner gets one line and does not reach the agent; anyone else's reply is an ordinary message. A request at level `2fa` never takes a swipe. After a restart of Angelia, use the code. When the broker is slow, a line says that the answer is on its way, and one more line gives the result. When the result is not known, you can answer again: a request counts only once.
@@ -180,7 +180,7 @@ A host check alone is not enough: an agent can open another page on the right ho
 - **Policy keys:** `tab_arg: 1` (the argument with the tab id; needs `host_arg`) and `"$ENTRY#AngeliaPage?"` in `secrets`. They go together. The broker fills that value from the tab, never from the vault.
 - **Upgrade.** An old policy still loads and works. But an entry action that drives Chrome without `tab_arg` cannot check the page, so it now asks on every run, and the message says why. The broker decides this by the content of the pinned script, so a copy of `chrome_login.py` under another name counts too. This is best effort: it looks for the word "chrome", so it misses a script that starts another program without that word, and a script that only mentions Chrome also asks. If the script cannot be read or does not match its pin, it also asks. Run the setup command below once, then `/restart`. If the policy already has the Keychain names, the bare command is enough: `node scripts/setup-easy-login.mjs`. It updates every copy of `chrome_login.py`, whatever its name, and lists the actions. It names each replaced file and its backup. It leaves another script that drives Chrome as it is, and says so. A run that fails restores the files and deletes only its own backups.
 - **On Linux** the same rule, message and list serve the action `web-login`. There is no tab before the login, so the agent names the page address, and the login browser opens exactly that address. See [Login browser on Linux](#login-browser-on-linux). `tab_arg` actions are refused outside macOS.
-- **What it does not stop.** A site can keep the redirect target on its server and put only a random handle in the address (`login_challenge`, `state`). Then neither the message nor the page compare can show where the login goes. An agent that runs its own JavaScript in the tab can read a filled field, or change what an approved page contains (`history.pushState` can show an approved address over other content of that site). The site's own scripts can do the same. In Mode A, an agent shell without the sandbox can write `login-pages.json` before a restart, like the policy file. The message cannot tell you if a page is honest: say yes only to the page where you log in.
+- **What it does not stop.** A site can keep the redirect target on its server and put only a random handle in the address (`login_challenge`, `state`), or write the target in base64. Then neither the message nor the page compare can show where the login goes. An agent that runs its own JavaScript in the tab can read a filled field, or change what an approved page contains (`history.pushState` can show an approved address over other content of that site). The site's own scripts can do the same. In Mode A, an agent shell without the sandbox can write `login-pages.json` before a restart, like the policy file. The message cannot tell you if a page is honest: say yes only to the page where you log in.
 
 ## Easy logins on macOS
 
