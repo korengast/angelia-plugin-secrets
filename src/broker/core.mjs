@@ -4455,11 +4455,11 @@ export class BrokerCore {
   #ownApprovalChat({ profile, actionName, actionSpec, cleanArgs, candidates, gateInfo, host }) {
     const chat = getProfilePolicy(this.#policy, profile)?.approval_chat;
     if (!chat || gateInfo.money || !gateInfo.gates.includes('ask') || gateInfo.gates.includes('ask-2fa')) return null;
-    // A pinned script without a vault entry of the agent's choice: the policy names the profile, the script and its secrets.
-    if (!candidates) return chat;
+    if (!candidates && actionSpec.money_in_approval_chat) return chat;
     const moneyHosts = this.#policy.money_hosts ?? null;
     const moneyTags = this.#policy.approval_levels?.money_tags;
     const decoded = cleanArgs.map((a) => { try { return decodeURIComponent(a); } catch { return ''; } });
+    // A plain action has no entry that says what it is for: its names and arguments may.
     const words = [actionName, ...actionSpec.secrets, ...cleanArgs, ...decoded].flatMap((s) => s.split(/[^\p{L}\p{N}.-]+/u));
     if (words.some((w) => isMoneyHost(w.replace(/^[.-]+/, ''), moneyHosts))) return null;
     const aliasesOf = (title) => {
@@ -4477,7 +4477,7 @@ export class BrokerCore {
       return null;
     }
     // An entry with no site at all can be a bank too.
-    if (!host && candidates.some((c) => !entryUrlHost(c.url) && !c.angeliaHosts && aliasesOf(c.title).length === 0)) return null;
+    if (candidates && !host && candidates.some((c) => !entryUrlHost(c.url) && !c.angeliaHosts && aliasesOf(c.title).length === 0)) return null;
     return chat;
   }
 
@@ -5364,14 +5364,14 @@ export class BrokerCore {
       changed();
       return;
     }
+    // Hours can lie between the request and the yes. Before the next check, which reads the vault.
+    if (!this.#vault.isUnlocked()) {
+      fail(423, VAULT_LOCKED_ERROR);
+      return;
+    }
     // Asked in a chat that this request may not go to any more: the yes may come from there.
     if (intent.ownChat && this.#ownApprovalChat({ profile: intent.profile, actionName: intent.actionName, actionSpec, cleanArgs: intent.cleanArgs, candidates: fresh, gateInfo: now, host: intent.hostValue }) !== intent.ownChat) {
       changed();
-      return;
-    }
-    // Hours can lie between the request and the yes.
-    if (!this.#vault.isUnlocked()) {
-      fail(423, VAULT_LOCKED_ERROR);
       return;
     }
     // Again: another run may have started during the read.

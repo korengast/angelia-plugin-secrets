@@ -68,14 +68,14 @@ const action = (script, extra) => `    script: ${script}\n    sha256: ${sha256He
 const ANY = 'allow_args: ["[^\\\\x00-\\\\x1f]{1,200}"]';
 
 /** `chat`: the new key of the profile ops; `ttl`: the new key of the action deploy. */
-const policyText = (dir, script, { chat = GROUP, ttl = null, top = '', levels = '', deploy = '', login = '', transport = '' } = {}) => `version: 1
+const policyText = (dir, script, { chat = GROUP, ttl = null, top = '', levels = '', deploy = '', pay = '', login = '', transport = '' } = {}) => `version: 1
 owners: ["${OWNER}", "whatsapp:${LID}"]
 vault: {backend: kdbx, path: ${join(dir, 'v.kdbx')}, unlock: sealed, read_only: true}
 ${transport}${top}actions:
   deploy:
 ${action(script, `    secrets: [API_KEY]\n    ${ANY}\n    approval: ask\n${ttl === null ? '' : `    approval_ttl_seconds: ${ttl}\n`}${deploy}`)}
   pay:
-${action(script, `    secrets: [PAY_KEY]\n    ${ANY}\n    approval: ask\n`)}
+${action(script, `    secrets: [PAY_KEY]\n    ${ANY}\n    approval: ask\n${pay}`)}
   strong:
 ${action(script, `    secrets: [API_KEY]\n    ${ANY}\n    approval: ask-2fa\n`)}
   login:
@@ -262,6 +262,12 @@ test('money, 2FA, unknown sites, user names and another profile stay in the priv
     ['a money tag', 'login', ['Tagged', 'tagged.example']],
     ['money_hosts', 'login', ['Site', 'site.example'], { top: 'money_hosts: [site.example]\n' }],
     ['a named level does not change that', 'login', ['Bank-Demo', 'www.discountbank.co.il'], { levels: 'approval_levels: {default: every, entries: {"Bank-Demo": "window:8h"}}\n' }],
+    ['a stored key of a payment site', 'pay', ['now']],
+    ['a bank in an argument', 'deploy', ['--to=https://paypal.com/x']],
+    ['a bank in an encoded argument', 'deploy', ['u=https%3A%2F%2Fpaypal.com']],
+    ['the permission of another action', 'pay', ['now'], { deploy: '    money_in_approval_chat: true\n' }],
+    ['permission false', 'deploy', ['--to=https://paypal.com/x'], { deploy: '    money_in_approval_chat: false\n' }],
+    ['2FA of the level, with permission', 'deploy', ['now'], { deploy: '    money_in_approval_chat: true\n', levels: 'approval_levels: {actions: {deploy: 2fa}}\n' }],
     ['an entry with no site', 'use-entry', ['NoSite']],
     ['several entries with user names', 'login', ['Twin', 'twin.example']],
     ['2FA of the action', 'strong', ['now']],
@@ -278,11 +284,7 @@ test('money, 2FA, unknown sites, user names and another profile stay in the priv
     });
   }
   const h = await setup(t);
-  for (const [action, args] of [
-    ['login', ['Site', 'site.example']], ['use-entry', ['Site']],
-    // A pinned script that spends: the policy put it there.
-    ['pay', ['now']], ['deploy', ['--to=https://paypal.com/x']],
-  ]) assert.deepEqual((await h.ask(action, args)).msgs.map((m) => m.key), [GROUP], action);
+  for (const [action, args] of [['login', ['Site', 'site.example']], ['use-entry', ['Site']]]) assert.deepEqual((await h.ask(action, args)).msgs.map((m) => m.key), [GROUP], action);
   h.clean();
 });
 
@@ -654,4 +656,24 @@ test('a late yes that meets a full queue starts by itself a little later, with n
   h.skip = 61_000;
   for (let n = 0; n < 700 && ends(h).length < 2; n++) await pause(10);
   assert.match(ends(h)[1].text, /was approved and has run/);
+});
+
+test('money_in_approval_chat: the policy lets one pinned script ask about money in the group', async (t) => {
+  const key = '    money_in_approval_chat: true\n';
+  const h = await setup(t, { policy: { deploy: key, pay: key } });
+  for (const [action, args] of [['pay', ['now']], ['deploy', ['--to=https://paypal.com/x']]]) {
+    const a = await h.ask(action, args);
+    assert.deepEqual(a.msgs.map((m) => m.key), [GROUP], action);
+    assert.match(await h.reply(a.msg, 'approved'), /^Approved/);
+    assert.equal((await a.done()).ok, true);
+  }
+  h.clean();
+  const parse = (o) => parseAndValidatePolicy(policyText('/var/lib/x', '/etc/x/probe.cjs', o));
+  assert.equal(Object.hasOwn(parse({}).actions.deploy, 'money_in_approval_chat'), false);
+  assert.throws(() => parse({ deploy: '    money_in_approval_chat: "yes"\n' }), /policy\.actions\.deploy\.money_in_approval_chat must be true or false/);
+  assert.throws(() => parse({ login: key }), /policy\.actions\.login\.money_in_approval_chat is only for a pinned script without entry_arg/);
+  const web = policyText('/var/lib/x', '/etc/x/probe.cjs').replace('actions:\n', 'actions:\n  web-login: {builtin: login-browser, approval: ask, money_in_approval_chat: true}\n');
+  assert.throws(() => parseAndValidatePolicy(web), /money_in_approval_chat/);
+  assert.throws(() => assertPinsKept(parse({}), parse({ deploy: key }), null), /may not add or change action "deploy"/);
+  assert.match(summarizePolicy(parse({ deploy: key })), /Action deploy: .*money requests may go to the approval chat/);
 });

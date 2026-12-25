@@ -64,6 +64,7 @@ actions:
   #   approval: auto
   #   timeout_seconds: 60
   #   approval_ttl_seconds: 600   # time to answer an ask, 60..43200 (default 300; not for logins)
+  #   money_in_approval_chat: true   # this script may ask about money in the profile's approval_chat
 
 # How often the owner is asked for a login. A new login page always asks, at every level.
 # Less often, for example: "default: window:8h". Bank, card and broker sites, and

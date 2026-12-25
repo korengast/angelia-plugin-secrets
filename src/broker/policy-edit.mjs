@@ -247,7 +247,8 @@ export function assertPinsKept(cur, next, removedAction) {
     const b = next.actions[name];
     if (!a || a.script !== b.script || a.sha256 !== b.sha256 || !isDeepStrictEqual(a.secrets, b.secrets) ||
       !isDeepStrictEqual(a.allow_args, b.allow_args) || a.inject !== b.inject ||
-      a.entry_arg !== b.entry_arg || a.host_arg !== b.host_arg || a.tab_arg !== b.tab_arg || a.approval_ttl_seconds !== b.approval_ttl_seconds) {
+      a.entry_arg !== b.entry_arg || a.host_arg !== b.host_arg || a.tab_arg !== b.tab_arg || a.approval_ttl_seconds !== b.approval_ttl_seconds ||
+      a.money_in_approval_chat !== b.money_in_approval_chat) {
       throw new Error(`a policy edit may not add or change action "${name}"`);
     }
   }
@@ -347,7 +348,7 @@ export function summarizePolicy(policy) {
         eff = `${floor2fa ? '2fa (own ask-2fa is the floor)' : lv.default.text}; money ${lv.money.text}; entry and group levels override`;
       }
     }
-    lines.push(`Action ${name}${a.builtin ? ' (website login on this server)' : ''}: own approval ${a.approval.join('+')}, effective ${eff}${a.entry_arg !== null ? ', vault entry' : ''}${a.host_arg !== null && a.host_arg !== undefined ? ', host checked first' : ''}${a.builtin || (a.tab_arg !== null && a.tab_arg !== undefined) ? ', asks on each new page' : ''}${pageCheckState(a) === 'unchecked' ? ', page NOT checked (asks every time; run the setup command)' : ''}${a.approval_ttl_seconds ? `, approval time ${timeLeft(a.approval_ttl_seconds * 1000, 'en')}` : ''}`);
+    lines.push(`Action ${name}${a.builtin ? ' (website login on this server)' : ''}: own approval ${a.approval.join('+')}, effective ${eff}${a.entry_arg !== null ? ', vault entry' : ''}${a.host_arg !== null && a.host_arg !== undefined ? ', host checked first' : ''}${a.builtin || (a.tab_arg !== null && a.tab_arg !== undefined) ? ', asks on each new page' : ''}${pageCheckState(a) === 'unchecked' ? ', page NOT checked (asks every time; run the setup command)' : ''}${a.approval_ttl_seconds ? `, approval time ${timeLeft(a.approval_ttl_seconds * 1000, 'en')}` : ''}${a.money_in_approval_chat ? ', money requests may go to the approval chat' : ''}`);
   }
   for (const [name, p] of Object.entries(policy.profiles)) {
     lines.push(`Profile ${name}: actions [${p.allow_actions.join(', ')}], secrets [${p.allow_secrets.join(', ')}]${p.approval_chat ? `, asks in ${p.approval_chat}` : ''}`);

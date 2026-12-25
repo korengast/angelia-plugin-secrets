@@ -219,6 +219,7 @@ const ACTION_KEYS = new Set([
   'host_arg',
   'tab_arg',
   'approval_ttl_seconds',
+  'money_in_approval_chat',
 ]);
 const BUILTIN_ACTION_KEYS = new Set(['builtin', 'approval']);
 const APPROVAL_LEVEL_KEYS = new Set(['default', 'money', 'money_tags', 'actions', 'entries', 'groups']);
@@ -915,6 +916,13 @@ export function parseAndValidatePolicy(rawText, opts = {}) {
         if (entryArg !== null) throw new Error(ttlNotForLogin(`policy.actions.${actionName}`));
         approvalTtl = assertIntRange(rawAction.approval_ttl_seconds, 60, 43200, `policy.actions.${actionName}.approval_ttl_seconds`);
       }
+      // The policy's yes to asking about money in a chat that others read, for this one script.
+      const moneyInChat = rawAction.money_in_approval_chat;
+      if (Object.hasOwn(rawAction, 'money_in_approval_chat')) {
+        const label = `policy.actions.${actionName}.money_in_approval_chat`;
+        if (typeof moneyInChat !== 'boolean') throw new Error(`${label} must be true or false`);
+        if (entryArg !== null) throw new Error(`${label} is only for a pinned script without entry_arg: a login to a bank, card or broker is always asked in the private chat`);
+      }
 
       Object.defineProperty(actions, actionName, {
         value: {
@@ -930,6 +938,7 @@ export function parseAndValidatePolicy(rawText, opts = {}) {
           host_arg: hostArg,
           tab_arg: tabArg,
           ...(approvalTtl !== null ? { approval_ttl_seconds: approvalTtl } : {}),
+          ...(moneyInChat ? { money_in_approval_chat: true } : {}),
         },
         enumerable: true,
         writable: false,
