@@ -40,7 +40,7 @@ process.stdin.on('data', (c) => { raw += c; });
 process.stdin.on('end', () => { require('node:fs').appendFileSync(${JSON.stringify(log)}, 'run\\n'); process.stdout.write(JSON.stringify({ ok: true, len: JSON.parse(raw)['$ENTRY#Password'].length }) + '\\n'); });
 `;
 
-async function makeBroker(t, dir, clock) {
+async function makeBroker(t, dir, clock, ownChat) {
   const vaultPath = join(dir, 'v.kdbx');
   const v = new KdbxVault(vaultPath, { kdf: KDF });
   await v.create(PASS);
@@ -73,7 +73,7 @@ profiles:
   ops:
     allow_actions: [chrome-login]
     chats: ["${AGENT}"]
-approval_levels: {default: every}
+${ownChat ? `    approval_chat: "${AGENT}"\n` : ''}approval_levels: {default: every}
 `);
   const vault = createVaultFromPolicy(policy, { kdf: KDF });
   await vault.open(PASS);
@@ -105,12 +105,12 @@ function agentIn(o, key) {
 }
 
 /** `lid`: the table knows the owner's chat by the other WhatsApp id. `wrapper`: other code for the plugin's entry file. */
-async function start(t, { lid = false, home = {}, wrapper = null } = {}) {
+async function start(t, { lid = false, home = {}, wrapper = null, ownChat = false, ops = {} } = {}) {
   const [{ Config }, { Orchestrator }, { loadPlugins }, { pluginRuntimeOf }] = await Promise.all([
     load('instance/config/schema.js'), load('core/orchestrator.js'), load('plugin/loader.js'), load('daemon/plugin-runtime.js')]);
   const dir = makeTempDir(t);
   const h = { clock: { ms: 0 }, sent: [], logs: [], n: 0, dir };
-  const agentSocket = await makeBroker(t, dir, h.clock);
+  const agentSocket = await makeBroker(t, dir, h.clock, ownChat);
   const state = join(dir, 'state');
   const at = join(state, 'plugins/secrets');
   mkdirSync(at, { recursive: true });
@@ -124,7 +124,7 @@ async function start(t, { lid = false, home = {}, wrapper = null } = {}) {
     profiles: { home: { cwd: dir, ...home }, ops: { cwd: dir } },
     routes: [
       { platform: 'whatsapp', chat, profile: 'home', owners: [lid ? LID : PHONE], allow_from: ['*'] },
-      { platform: 'whatsapp', chat: AGENT.slice(9), profile: 'ops', mention: 'required', owners: [PHONE], allow_from: [PHONE] },
+      { platform: 'whatsapp', chat: AGENT.slice(9), profile: 'ops', mention: 'required', owners: [PHONE], allow_from: [PHONE], ...ops },
     ],
     defaults: { max_out_per_min: 1000, burst_ms: 0 },
   });
@@ -143,6 +143,12 @@ async function start(t, { lid = false, home = {}, wrapper = null } = {}) {
   h.say = (text, to = null, extra = {}) => h.o.handle({
     platform: 'whatsapp', chat, sender: lid ? LID : `${PHONE}@s.whatsapp.net`, id: `I${++h.n}`, text, isGroup: false, mentioned: false, media: [], at: Date.now(),
     ...(to ? { reply: { id: to, ours: true }, quoted: h.sent.find((s) => s.id === to)?.text } : {}), ...extra,
+  });
+  h.groupAgent = agentIn(h.o, AGENT);
+  /** A message in the agent's group. A reply to the bot counts as a mention, as in the WhatsApp adapter. */
+  h.sayInGroup = (text, sender, to = null, senderJid = `${sender}@s.whatsapp.net`) => h.o.handle({
+    platform: 'whatsapp', chat: AGENT.slice(9), sender, senderJid, id: `I${++h.n}`, text, isGroup: true, mentioned: true, media: [], at: Date.now(),
+    ...(to ? { reply: { id: to, ours: true }, quoted: h.sent.find((s) => s.id === to)?.text } : {}),
   });
   /** The agent's command, by the route that the plugin gives the daemon. */
   h.run = async (body = {}) => {
@@ -257,4 +263,34 @@ test('real core: the plugin is off for the approval chat: one message with the c
   assert.equal(h.logs.filter((l) => /swipe answers are off/.test(l)).length, 1);
   const warnings = await h.reg.configWarnings(h.o.cfg, h.dir);
   assert.equal(warnings.filter((w) => /swipe answers are off, .*turned off for the approval chat \(profile "home"\)/.test(w)).length, 1, warnings.join('\n'));
+});
+
+test('real core: the profile asks in its own group; only the swipe of an owner of the vault counts', { skip }, async (t) => {
+  const h = await start(t, { ownChat: true, ops: { owners: [PHONE, '15550100002'], allow_from: ['*'] } });
+  const a = await h.ask();
+  assert.equal(`whatsapp:${a.msg.to}`, AGENT);
+  assert.match(a.msg.text, /Swipe and answer yes or no \(5 minutes\)$/);
+  assert.doesNotMatch(a.msg.text, CODE_RE);
+  await h.sayInGroup('yes', '15550100002', a.msg.id); // an owner of the route, not of the vault
+  await until(() => /Only an owner of the vault can answer/.test(h.last()), 'the refusal');
+  await h.sayInGroup('yes', '15550100003', a.msg.id); // a member: a message like any other
+  await until(() => h.groupAgent.turns.length === 1, 'the turn of the member');
+  assert.equal((await h.run({ approvalId: a.id, waitMs: 50 })).status, 'approval_pending');
+  const refusals = () => h.sent.filter((s) => /Only an owner of the vault can answer/.test(s.text)).length;
+  await h.sayInGroup('yes', PHONE, a.msg.id, `${PHONE}@lid`); // another person, whose lid has the same digits
+  await until(() => refusals() === 2, 'the refusal of the lid');
+  await h.sayInGroup('yes', PHONE, a.msg.id);
+  await until(() => h.sent.some((s) => s.text.startsWith('Approved')), 'the receipt');
+  assert.equal(`whatsapp:${h.sent.find((s) => s.text.startsWith('Approved')).to}`, AGENT);
+  assert.equal((await h.run({ approvalId: a.id, waitMs: 10_000 })).ok, true);
+  assert.equal(h.runs(), 1);
+  assert.ok(h.sent.every((s) => `whatsapp:${s.to}` !== AGENT || !CODE_RE.test(s.text)));
+});
+
+test('real core: the plugin is off for the group: the private chat gets the request with the code', { skip }, async (t) => {
+  const h = await start(t, { ownChat: true, ops: { plugins: { secrets: false } } });
+  const a = await h.ask();
+  assert.equal(`whatsapp:${a.msg.to}`, OWNER);
+  assert.match(a.msg.text, CODE_RE);
+  assert.match(a.msg.text, /Asked here and not in the chat of .*ops.*: the secrets plugin is turned off there/);
 });

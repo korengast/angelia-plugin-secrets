@@ -24,18 +24,19 @@ import { createSyncAdapterFromPolicy, createVaultFromPolicy } from '../broker/st
 import { UnlockManager, initVaultWithUnattendedRecovery } from '../broker/storage/unlock.mjs';
 import { zeroBuffer } from '../broker/storage/vault.mjs';
 import { TunnelManager } from '../broker/web/tunnels.mjs';
-import { approvalChatProblem, assertLocalModeAllowed, checkSecretsConfig, findScopedSecretsConfigIssues, isUnknownLidChat, swipeProblem } from './checks.mjs';
+import { approvalChatProblem, assertLocalModeAllowed, checkSecretsConfig, findScopedSecretsConfigIssues, isUnknownLidChat, profileChatLines, profileChatProblem, saysSenderKind, swipeProblem } from './checks.mjs';
 import { BrokerPollBackoff, DROP_LINK_WARNING, DropLinkRegistry, cleanErrorText } from './drop-guard.mjs';
 import { publicSuffixProblem } from '../broker/entry-select.mjs';
 import { autoUnlockFromKeychain } from './keychain-unlock.mjs';
 import { createKeychain } from '../shared/keychain.mjs';
 import { feedClaudeLoginCode, runGhLoginWithToken, verifyTmuxPaneExists } from './claude-login.mjs';
-import { effectiveOwners, isInstanceOwnerDm, ownerIdFromInbound } from './owner-gate.mjs';
+import { effectiveOwners, ownerIdFromInbound, ownerIdInDm, ownerIdInSharedChat } from './owner-gate.mjs';
 import { parsePolicyCommand, weakDefaultNote } from './policy-command.mjs';
+import { OpenRequestStore } from '../broker/open-requests.mjs';
 import { LoginPageStore } from '../broker/login-pages.mjs';
 import { answerOriginRequest, runOriginRelayLoop } from './origin-relay.mjs';
 import { BrokerSocketClient, InProcessBrokerClient } from './socket-client.mjs';
-import { SwipeAnswers, isPrivateChatKey, maskApprovalCodes, noticeText, slowLine } from './swipe-answers.mjs';
+import { MOVED_WHY, SwipeAnswers, holdsApprovalSecret, isPrivateChatKey, maskApprovalCodes, noticeText, sharedChatText, slowLine } from './swipe-answers.mjs';
 
 export const apiVersion = 1;
 export const name = 'secrets';
@@ -289,6 +290,7 @@ function registerImpl(api, testOverrides) {
   const swipes = new SwipeAnswers();
   // An older core cannot tell the plugin about a reply: the message then asks for the code.
   const canSwipe = features.includes('reply-handler') && typeof api.registerReplyHandler === 'function';
+  const canTell = saysSenderKind(api.angeliaVersion);
 
   const swipeLimits = { core: SWIPE_CORE_LIMIT_MS, answer: SWIPE_ANSWER_MS, ...testOverrides?.swipeLimits };
   // Why the core did not take the last swipe message, for the log and /secret status.
@@ -303,6 +305,10 @@ function registerImpl(api, testOverrides) {
   let offTold = false;
   /** Requests whose message was not sent, so that the caller hears it: nobody can approve them. */
   const unsentRequests = new Set();
+  /** Requests that could not be asked in their profile's own chat, with the reason: that chat is not tried again. */
+  const movedRequests = new Map();
+  /** The broker knows that this daemon started, so it asks again what only a message from before could answer. */
+  let startTold = false;
 
   /** Why nothing is sent to the approval chat, or null. */
   function noticesOff(cfg) {
@@ -324,9 +330,10 @@ function registerImpl(api, testOverrides) {
   function unsentAnswer(res) {
     if (!/^approval_(?:required|pending)$/.test(res.json?.status) || !unsentRequests.has(res.json.approvalId)) return null;
     const why = noticesOff(api.cfg);
+    const moved = movedRequests.get(res.json.approvalId);
     return { status: 409, json: { ok: false, error: `the owner was not asked, so nobody can approve this: ${why
       ? `${why}. The owner must correct approval_chat or owners of the secrets plugin (if it is the owner's own direct chat, one /secret status from there is enough until the next restart)`
-      : 'the message could not be sent. Try again in 5 minutes'}` } };
+      : 'the message could not be sent. Try again in 5 minutes'}${moved ? `. The chat of the profile was no way either: ${MOVED_WHY.en[moved]}` : ''}` } };
   }
 
   /** Why approval messages ask for the code and not for a swipe, in one line; null when they can be swiped. */
@@ -355,6 +362,63 @@ function registerImpl(api, testOverrides) {
   }
 
   /**
+   * Asks in the profile's own chat, which others can read. The one place that sends an approval there.
+   * @returns {Promise<string | null>} null: it is there; else why not (a key of MOVED_WHY)
+   */
+  async function askInSharedChat(item) {
+    const { key, profile } = item.reply.chat;
+    const problem = profileChatProblem(api.cfg, { chat: key, profile, owners: effectiveOwners(api.cfg, pluginCfg.owners), canSwipe, canTell });
+    if (problem) return problem;
+    const lang = langForChatKey(api.cfg, key);
+    const text = sharedChatText(item, { lang });
+    if (text === null) return 'text';
+    try {
+      const sent = await runtimeRef.send(key, text, { source: null, trackReplies: true });
+      if (!Array.isArray(sent?.ids) || sent.ids.length === 0) return 'failed';
+      swipes.track(sent.ids, item.reply, lang, { shared: true });
+      return null;
+    } catch (err) {
+      const raw = err?.message || String(err);
+      api.log?.(`an approval request was not sent to ${key}: ${cleanErrorText(raw)}`);
+      return /^trackReplies: [^]*nothing was sent$/.test(raw) ? 'refused' : 'failed';
+    }
+  }
+
+  /** The request for the private chat with the reason, or null when it was asked in the profile's own chat. */
+  async function askInOwnChat(item) {
+    let why = movedRequests.get(item.approvalId);
+    if (!why) {
+      why = await askInSharedChat(item);
+      if (why === null) return null;
+      movedRequests.set(item.approvalId, why);
+      if (movedRequests.size > 256) movedRequests.delete(movedRequests.keys().next().value);
+      api.log?.(`an approval request of profile ${item.reply.chat.profile} goes to the private chat: ${MOVED_WHY.en[why]}`);
+      // The broker then names it in no other chat, and it does not count there.
+      try {
+        await (await ensureClient()).request('POST', '/daemon/notices', { movedIds: [item.approvalId] });
+      } catch (err) {
+        logMetadataOnly('plugin', 'moved-request-not-told', err);
+      }
+    }
+    return { ...item, reply: { ...item.reply, moved: { profile: item.reply.chat.profile, why } } };
+  }
+
+  /** Why the own approval chats of profiles cannot be used, one line each. */
+  async function ownChatProblems() {
+    const res = await (await ensureClient()).request('GET', '/config-summary');
+    if (res.status !== 200) return [];
+    return profileChatLines(api.cfg, res.json?.profiles, { owners: effectiveOwners(api.cfg, pluginCfg.owners), canSwipe, canTell });
+  }
+
+  async function logOwnChatProblems() {
+    try {
+      for (const line of await ownChatProblems()) api.log?.(`secrets: ${line}`);
+    } catch (err) {
+      logMetadataOnly('plugin', 'approval-chat-check-failed', err);
+    }
+  }
+
+  /**
    * `notice`: a text, or a broker notice; its `reply` part (an approval request) is for this daemon only.
    * @returns {Promise<boolean>} false: it stays at the broker for another try
    */
@@ -372,11 +436,32 @@ function registerImpl(api, testOverrides) {
     return sent || ended;
   }
 
+  /**
+   * A line about a request, for the chat that it came from. With a source, so the agent there reads it at its next turn.
+   * @returns {Promise<boolean>} false: that chat cannot take it, and the owner's private chat gets it
+   */
+  async function postInAgentChat({ post: { key, profile, here }, text, texts }) {
+    if (!key || !(here || key === approvalChatOf(api.cfg)) || profileForChatKey(api.cfg, key) !== profile) return false;
+    try {
+      await runtimeRef.send(key, texts?.[langForChatKey(api.cfg, key)] ?? text, { source: 'secrets' });
+      return true;
+    } catch (err) {
+      api.log?.(`a line about a request was not sent to ${key}: ${cleanErrorText(err?.message || String(err))}`);
+      return false;
+    }
+  }
+
   /** @returns {Promise<boolean>} did it go out? */
   async function deliverNotice(item) {
     if (!runtimeRef) {
       api.log?.('dropped secrets notice: runtime sender is unavailable (refusing LLM notifyOwner fallback)');
       return false;
+    }
+    if (item.post && await postInAgentChat(item)) return true;
+    if (item.reply?.chat) {
+      const moved = await askInOwnChat(item);
+      if (moved === null) return true;
+      item = moved;
     }
     const targetChat = approvalChatOf(api.cfg);
     const problem = noticesOff(api.cfg);
@@ -443,13 +528,17 @@ function registerImpl(api, testOverrides) {
     noticePollInFlight = true;
     try {
       const c = await ensureClient();
-      const res = await c.request('POST', '/daemon/notices', { drain: false });
+      const res = await c.request('POST', '/daemon/notices', { drain: false, ...(startTold ? {} : { started: true }) });
       if (res.status === 403) {
         if (!noticeRelayWarned) {
           noticeRelayWarned = true;
           api.log?.(`secrets broker notice relay unavailable: ${res.json?.error || 'forbidden'}`);
         }
         return;
+      }
+      if (res.status === 200 && !startTold) {
+        startTold = true;
+        void logOwnChatProblems();
       }
       if (res.status !== 200 || !Array.isArray(res.json?.notices) || res.json.notices.length === 0) return;
       const ackIds = [];
@@ -616,6 +705,8 @@ function registerImpl(api, testOverrides) {
     twoFactorStore.load();
     const loginPages = new LoginPageStore(join(localStateDir, 'login-pages.json'), { workspaceDirs });
     const loginPagesProblem = loginPages.load({ actions: Object.keys(policy.actions) });
+    const openRequests = new OpenRequestStore(join(localStateDir, 'open-requests.json'), { workspaceDirs });
+    const openRequestsProblem = openRequests.load();
     const approvalEngine = new ApprovalEngine({ twoFactorStore });
     const localTunnelManager = testOverrides?.tunnelManager ?? new TunnelManager({
       // Local mode (no broker): resolve each tool once, to an absolute path.
@@ -638,6 +729,7 @@ function registerImpl(api, testOverrides) {
       approvalEngine,
       audit,
       loginPages,
+      openRequests,
       readTabUrl: testOverrides?.readTabUrl,
       tunnelManager: localTunnelManager,
       stagingRoot,
@@ -652,8 +744,15 @@ function registerImpl(api, testOverrides) {
       enforceDistinctRunnerUid: false,
       keychain: canAutoUnlock ? createKeychain(testOverrides?.runSecurity ? { run: testOverrides.runSecurity } : {}) : null,
       allowSameUidFallback: true,
-      onNotice: (notice) => {
-        void sendNoticeToOwner(notice);
+      onNotice: async (notice) => {
+        // At a start the platform may not be connected yet. A line for an agent's chat is tried again.
+        for (let n = 0; ; n++) {
+          if (await sendNoticeToOwner(notice)) return true;
+          // Given up: it is over, and must not come back after a restart as news.
+          if (n >= 20) return Boolean(notice.endOf);
+          if (!notice.endOf || pollStopped) return false;
+          await new Promise((resolve) => { setTimeout(resolve, testOverrides?.lineRetryMs ?? 15_000).unref?.(); });
+        }
       },
     });
     for (const alert of pendingStartupAlerts) {
@@ -663,6 +762,10 @@ function registerImpl(api, testOverrides) {
     if (loginPagesProblem) {
       localBroker.emitNotice({ type: 'login-pages-unusable', text: `Secrets: ${loginPagesProblem}. Each login page asks again.` });
     }
+    if (openRequestsProblem) {
+      localBroker.emitNotice({ type: 'open-requests-unusable', text: `Secrets: the list of open requests cannot be read (${openRequestsProblem}). Requests from before the restart have ended; the agents must ask again.` });
+    }
+    localBroker.reportLostRequests();
     client = new InProcessBrokerClient(localBroker);
     void startAutoUnlock();
     return client;
@@ -699,6 +802,7 @@ function registerImpl(api, testOverrides) {
     if (mode === 'local' && pluginCfg.policy_path) {
       try {
         await ensureClient();
+        void logOwnChatProblems();
         await runLocalSyncedInit();
         await Promise.race([startAutoUnlock(), sleepAbortable(AUTO_UNLOCK_START_WAIT_MS)]);
       } catch (err) {
@@ -892,6 +996,7 @@ function registerImpl(api, testOverrides) {
     if (localUnlock) localUnlock.lock();
     autoUnlockPromise = null;
     runtimeRef = null;
+    startTold = false;
     statusSnapshot = {
       mode,
       reachable: false,
@@ -1036,21 +1141,33 @@ function registerImpl(api, testOverrides) {
         const start = performance.now();
         // After its limit the core has told the chat "not confirmed" and drops ctx.reply.
         const coreWaits = () => performance.now() - start < swipeLimits.core;
+        // In a profile's own chat others read the lines, and the answer comes among other people.
+        const about = swipes.about(ctx.messageId);
+        const shared = about?.shared === true;
+        const mayShow = (line) => !shared || !holdsApprovalSecret(line);
         const say = async (line) => {
           if (!line) return;
           try {
-            if (coreWaits()) return void await ctx.reply(line);
+            if (coreWaits() && mayShow(line)) return void await ctx.reply(line);
           } catch (err) {
             api.log?.(`swipe answer line failed: ${cleanErrorText(err?.message || String(err))}`);
           }
           await sendNoticeToOwner(line);
         };
+        /** A line after the answer of this handler: ctx.reply does not work any more. */
+        const sayLater = async (line) => {
+          if (!shared || !runtimeRef || !mayShow(line)) return void await sendNoticeToOwner(line);
+          await runtimeRef.send(ctx.key, line, { source: null }).catch(() => sendNoticeToOwner(line));
+        };
         try {
+          const ownerId = ctx.isOwner !== true ? null
+            : shared ? ownerIdInSharedChat(ctx, api.cfg, pluginCfg.owners)
+              : ownerIdInDm(ctx, api.cfg, pluginCfg.owners);
           const work = swipes.answer(ctx, {
-            isOwner: ctx.isOwner === true && isInstanceOwnerDm(ctx, api.cfg, pluginCfg.owners),
+            isOwner: ownerId !== null,
             decide: async (body) => {
               const c = await ensureClient();
-              return c.request('POST', '/owner/approve', { ownerId: ownerIdFromInbound(ctx.inbound), ...body }, { timeoutMs: 15_000 });
+              return c.request('POST', '/owner/approve', { ownerId, ...body }, { timeoutMs: 15_000 });
             },
           });
           const slow = Symbol('slow');
@@ -1059,8 +1176,8 @@ function registerImpl(api, testOverrides) {
           timer.abort();
           if (line === null) return false;
           if (line === slow) {
-            if (coreWaits()) await say(slowLine(langForChatKey(api.cfg, approvalChatOf(api.cfg))));
-            void work.then((late) => late && sendNoticeToOwner(late)).catch((err) => logMetadataOnly('plugin', 'late-swipe-line-failed', err));
+            if (coreWaits()) await say(slowLine(about.lang));
+            void work.then((late) => late && sayLater(late)).catch((err) => logMetadataOnly('plugin', 'late-swipe-line-failed', err));
           } else {
             await say(line);
           }
@@ -1086,6 +1203,8 @@ function registerImpl(api, testOverrides) {
   api.registerConfigChecker?.(async (cfg, stateDir) => {
     const issues = await checkSecretsConfig(cfg, stateDir, api.config ?? pluginCfg, {
       workspaceDir: api.workspaceDir,
+      canSwipe,
+      canTell,
       onWarning: (warning) => api.log?.(`[secrets check-config warning] ${warning}`),
     });
     const noSwipe = swipesOff(cfg);
@@ -1111,7 +1230,8 @@ function registerImpl(api, testOverrides) {
       let ctx = inCtx;
       const cfg = api.cfg;
       const effectiveCfg = ctx.config ?? pluginCfg;
-      if (!isInstanceOwnerDm(ctx, cfg, effectiveCfg.owners)) {
+      const ownerId = ownerIdInDm(ctx, cfg, effectiveCfg.owners);
+      if (ownerId === null) {
         if (ctx.inbound?.isGroup === false) secretCommand = 'refused';
         await ctx.reply('Permission denied: /secret is restricted to instance owners in private DM chats.');
         return;
@@ -1128,7 +1248,6 @@ function registerImpl(api, testOverrides) {
       }
 
       const sub = (tokens[0] ?? 'status').toLowerCase();
-      const ownerId = ownerIdFromInbound(ctx.inbound);
 
       if (offBefore && !offTold) {
         const line = offNow
@@ -1188,6 +1307,7 @@ function registerImpl(api, testOverrides) {
           lines.push(...formatMissingSecretsLines(ownerRes));
           const noSwipe = swipesOff(api.cfg);
           if (noSwipe) lines.push(`Note: ${noSwipe}.`);
+          lines.push(...(await ownChatProblems()).map((l) => `Note: ${l}.`));
           const off = noticesOff(api.cfg);
           if (off) lines.push(`Warning: approval messages are not sent: ${noticesOffHelp(off, ctx)}`);
           await ctx.reply(lines.join('\n'));
@@ -1775,6 +1895,12 @@ function registerImpl(api, testOverrides) {
         }
         const unsent = res.status === 202 ? unsentAnswer(res) : null;
         if (unsent) return ctx.json(unsent.json, unsent.status);
+        if (res.status === 202 && res.json?.expiresAt) {
+          // The broker does not know yet that the message moved, and never which chat is the private one.
+          const { resultInChat, ...json } = res.json;
+          const told = (resultInChat && !movedRequests.has(json.approvalId)) || ctx.who.key === approvalChatOf(api.cfg);
+          return ctx.json(told ? { ...json, resultInChat: true } : json, 202);
+        }
         return ctx.json(res.json, res.status);
       } catch (err) {
         api.log?.(`run route error: ${err?.message || String(err)}`);

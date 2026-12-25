@@ -288,7 +288,7 @@ export async function runSecretsCli(argv, deps = {}) {
       if (!told && j.status !== 'running') {
         err(j.hasNoticeChannel === false
           ? 'waiting for approval: no owner notice channel is set, so ask the owner to check /secret'
-          : 'waiting for approval in your DM (the owner answers there)');
+          : j.asksInChat ? 'waiting for approval (an owner answers in this chat, or in the private one)' : 'waiting for approval in your DM (the owner answers there)');
         told = true;
       }
     } else if (j.status === 'running' && j.runId) {

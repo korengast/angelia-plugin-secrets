@@ -250,6 +250,19 @@ export function otherHosts(page, isTopLevel = (_label) => true) {
   return { hosts: [...found], unread };
 }
 
+const STANDARD = /^(?:oauth|openid|saml|auth|login|signin)[-_]?v?\d$/i;
+
+/**
+ * Can the path or the part after # of this page hold a token, as the link of a password reset does? Then only the owner
+ * may read it. A guess that is wrong costs little, so it is wide: a piece of 20 or more characters, or one of 6 or more with a digit
+ * or with letters that switch between small and capital again and again. Names of sign-in standards are no token.
+ */
+export function mayHoldToken(page) {
+  const text = decodeAll(`${page.path} ${page.fragment}`);
+  if (text === null) return true;
+  return text.split(/[\s/\\?&=;,:#]+/).some((x) => x.length >= 20 || (x.length >= 6 && /\d/.test(x) && !STANDARD.test(x)) || (x.match(/[a-z][A-Z]/g)?.length ?? 0) >= 2);
+}
+
 /**
  * A page for the approval message. A new page has its full host and path; `full` (Linux: the agent typed
  * the address) also leaves random-looking pieces as they are, else each shows only its length. Parameters

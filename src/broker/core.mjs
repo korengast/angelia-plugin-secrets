@@ -12,6 +12,7 @@ import {
   defaultCheckMainPid,
   hasForbiddenDisplayChar,
   hashActionArgs,
+  requestRef,
   verifyChatSession,
   verifyOwnerTurn,
 } from './approvals.mjs';
@@ -40,9 +41,10 @@ import {
   parseEntryRef,
   parseAndValidatePolicy,
 } from './policy.mjs';
-import { AUTO_ENTRY, entryUrlHost, portThatBlocks, gatesForLevel, hostFit, isExactFit, isTopLevelDomain, isValidHostArg, levelForLogin, parseApprovalLevel, resolveApprovalLevel, stricterLevel } from './entry-select.mjs';
+import { AUTO_ENTRY, entryUrlHost, portThatBlocks, gatesForLevel, hasMoneyTag, hostFit, isExactFit, isMoneyHost, isMoneyLogin, isTopLevelDomain, isValidHostArg, levelForLogin, parseApprovalLevel, resolveApprovalLevel, stricterLevel } from './entry-select.mjs';
 import { pageCheckState } from './login-script.mjs';
-import { LoginPageStore, argsAuditText, pageAuditText, pageForMessage, parseLoginPage } from './login-pages.mjs';
+import { OpenRequestStore } from './open-requests.mjs';
+import { LoginPageStore, argsAuditText, mayHoldToken, pageAuditText, pageForMessage, parseLoginPage } from './login-pages.mjs';
 import { codeIsLate, runWebLogin, parseLoginAddress } from './web-login.mjs';
 import { SELECTOR_FIELDS } from './login-action.mjs';
 import { unixSocketJsonRequest } from '../shared/http-transport.mjs';
@@ -56,7 +58,7 @@ import { createVaultFromPolicy } from './storage/factory.mjs';
 import { zeroBuffer } from './storage/vault.mjs';
 import { chatItem, sameItem, storeProblem } from '../shared/keychain.mjs';
 import { DropServer } from './web/drop-server.mjs';
-import { TWO_FACTOR_OFF, entryPortNotice, newFactorNotice, twoFactorOffNotice } from './approval-text.mjs';
+import { TWO_FACTOR_OFF, entryPortNotice, lostRequestsNotice, newFactorNotice, requestEndNotice, twoFactorOffNotice } from './approval-text.mjs';
 import { TunnelManager } from './web/tunnels.mjs';
 import { logMetadataOnly } from './security/fs-safe.mjs';
 
@@ -85,6 +87,13 @@ const MAX_RUN_RECORDS = 64;
 const MAX_ACTIVE_RUNS_PER_PROFILE = 4;
 const MAX_RUNS_PER_PROFILE = 8;
 const RUN_RETENTION_MS = 10 * 60_000;
+// The result of an action with approval_ttl_seconds: the agent hears of it later, in its chat, and may ask then.
+const LATE_RESULT_MS = 60 * 60_000;
+/** More than any chat key of a platform has. */
+const MAX_CHAT_KEY = 256;
+const MAX_LATE_RESULTS_PER_PROFILE = 8;
+/** An approved request that could not start yet is tried again after this time. */
+const START_RETRY_MS = 5_000;
 const MAX_PLUGIN_WAIT_MS = 20_000;
 const THROTTLED_AUDIT_WINDOW_MS = 60_000;
 const MAX_THROTTLED_AUDIT_PER_MIN = 20;
@@ -285,6 +294,8 @@ export class BrokerCore {
   #actionIntents = new Map();
   #windowGrants = new Map();
   #loginPages;
+  #openRequests;
+  #openRequestsUnsaved = false;
   #readTabUrl;
   /** Profile and tab id -> the read under way (or waiting for its turn): one at a time per tab. */
   #tabReads = new Map();
@@ -351,6 +362,7 @@ export class BrokerCore {
     auth2faServer = null,
     // Pages the owner approved (default: in memory only) and how to read a tab's URL.
     loginPages = null,
+    openRequests = null,
     readTabUrl,
     dropStore = null,
     dropServer = null,
@@ -412,6 +424,8 @@ export class BrokerCore {
     this.#audit = audit;
     this.#auth2faServer = auth2faServer;
     this.#loginPages = loginPages ?? new LoginPageStore(null, { now });
+    this.#openRequests = openRequests ?? new OpenRequestStore(null, { now });
+    this.#approvalEngine.restoreSharedAsks(this.#openRequests.asked());
     this.#readTabUrl = readTabUrl
       ?? (platform === 'darwin' ? (tab) => readChromeTabUrl(tab, undefined, { timeoutMs: TAB_READ_TIMEOUT_MS }) : null);
     this.#stagingRoot = stagingRoot;
@@ -512,6 +526,7 @@ export class BrokerCore {
 
   async shutdown() {
     this.#shuttingDown = true;
+    for (const intent of this.#actionIntents.values()) clearTimeout(intent.timer);
     await this.waitForSyncs();
     this.#syncAdapter?.clearTokenCache?.();
     if (this.#dropServer) {
@@ -523,7 +538,7 @@ export class BrokerCore {
   }
 
   /** @param {Record<string, any>} opts0 */
-  emitNotice({ type = 'notice', text, texts, approvalId, reply }) {
+  emitNotice({ type = 'notice', text, texts, approvalId, reply, post, endOf }) {
     if (!text) return;
     const item = {
       id: randomBytes(8).toString('hex'),
@@ -532,8 +547,9 @@ export class BrokerCore {
       text,
       ...(approvalId ? { approvalId } : {}),
     };
-    // For the daemon only: the notice script and the admin list have the text.
-    const daemonItem = { ...item, ...(texts ? { texts } : {}), ...(reply ? { reply } : {}) };
+    // For the daemon only: the notice script and the admin list have the text. `post`: { key, profile }, the chat of
+    // an agent that this line is for. `endOf`: requests that stay in the store until the line is out.
+    const daemonItem = { ...item, ...(texts ? { texts } : {}), ...(reply ? { reply } : {}), ...(post ? { post } : {}), ...(endOf ? { endOf } : {}) };
     this.#notices.push(item);
     if (this.#notices.length > MAX_NOTICE_QUEUE) {
       this.#notices.shift();
@@ -544,12 +560,13 @@ export class BrokerCore {
     const toRelay = () => {
       this.#daemonNotices.push(daemonItem);
       if (this.#daemonNotices.length > MAX_NOTICE_QUEUE) {
-        this.#daemonNotices.shift();
+        // A line that never goes out must not come back after a restart as news.
+        this.#linesOut([this.#daemonNotices.shift()]);
       }
     };
     if (!this.#policy.transport?.notice_script || securityAlert) toRelay();
     if (typeof this.#onNotice === 'function') {
-      void Promise.resolve(this.#onNotice(daemonItem)).catch((err) => logMetadataOnly('core', 'notice-delivery-failed', err));
+      void Promise.resolve(this.#onNotice(daemonItem)).then((sent) => { if (sent === true) this.#linesOut([daemonItem]); }).catch((err) => logMetadataOnly('core', 'notice-delivery-failed', err));
     }
     const noticeScript = this.#policy.transport?.notice_script;
     if (noticeScript && this.#noticeTasks.size >= MAX_NOTICE_SCRIPT_TASKS) {
@@ -1317,6 +1334,10 @@ export class BrokerCore {
   }
 
   async #authenticateChatCaller(profile, body) {
+    // It is kept in the state file, which must stay small enough to load again.
+    if (typeof body?.chatKey === 'string' && body.chatKey.length > MAX_CHAT_KEY) {
+      return { ok: false, status: 400, reason: `the chat key is longer than ${MAX_CHAT_KEY} characters` };
+    }
     const requireAuth = this.#effectiveRequireChatAuth();
     const profPolicy = getProfilePolicy(this.#policy, profile);
     if (!requireAuth) {
@@ -1357,6 +1378,7 @@ export class BrokerCore {
         acceptEditsSandboxed: Boolean(p.accept_edits_sandboxed),
         chatsCount: Array.isArray(p.chats) ? p.chats.length : 0,
         usesOwnerTurnAction,
+        ...(p.approval_chat ? { approvalChat: p.approval_chat } : {}),
       };
     }
     const vaultBackend = this.#policy.vault?.backend ?? null;
@@ -1561,13 +1583,23 @@ export class BrokerCore {
       if (Array.isArray(body?.ackIds)) {
         const ackSet = new Set(body.ackIds.filter((id) => typeof id === 'string' && id.length > 0));
         const before = this.#daemonNotices.length;
+        this.#linesOut(this.#daemonNotices.filter((n) => ackSet.has(n.id)));
         this.#daemonNotices = this.#daemonNotices.filter((n) => !ackSet.has(n.id));
         const acked = before - this.#daemonNotices.length;
         return { status: 200, json: { ok: true, acked, remaining: this.#daemonNotices.length } };
       }
+      if (Array.isArray(body?.movedIds)) {
+        for (const id of body.movedIds) this.#askedInPrivate(id);
+        return { status: 200, json: { ok: true } };
+      }
+      if (body?.started === true) this.#askAgainInPrivate();
+      this.#pruneIntents();
       const drain = body?.drain !== false;
       const notices = [...this.#daemonNotices];
-      if (drain) this.#daemonNotices = [];
+      if (drain) {
+        this.#linesOut(notices);
+        this.#daemonNotices = [];
+      }
       return { status: 200, json: { ok: true, notices } };
     }
 
@@ -3907,7 +3939,7 @@ export class BrokerCore {
       const sel = this.#selectEntryCandidates(actionSpec, entryRaw, hostValue);
       if (!sel.ok) {
         this.#recordEntryMiss(profile, actionName, sel.reason ?? 'refused');
-        return { status: sel.status, json: { ok: false, error: sel.error } };
+        return sel.status === 404 ? this.#entryUnusable(profile) : { status: sel.status, json: { ok: false, error: sel.error } };
       }
       candidates = sel.candidates;
     }
@@ -3923,7 +3955,7 @@ export class BrokerCore {
     if (gateInfo.ambiguous2fa) {
       // Same answer as a refused lookup (no oracle); the audit row says why.
       this.#recordEntryMiss(profile, actionName, 'several entries fit and the level is 2fa');
-      return { status: 404, json: { ok: false, error: ENTRY_UNUSABLE_ERROR } };
+      return this.#entryUnusable(profile);
     }
     const { level, ambiguous } = gateInfo;
     let gates = gateInfo.gates;
@@ -3996,7 +4028,7 @@ export class BrokerCore {
           ownerTurnVerified = true;
         }
         // The owner already said yes to this request, but it could not run yet: use that yes.
-        const live = page ? this.#approvedIntentFor({ profile, chatKey, actionName, argHash: hashActionArgs(cleanArgs), scriptHash: actionSpec.sha256, pageKey: page.key }) : null;
+        const live = page || !candidates ? this.#approvedIntentFor({ profile, chatKey, actionName, argHash: hashActionArgs(cleanArgs), scriptHash: actionSpec.sha256, pageKey: page?.key }) : null;
         if (live) {
           this.#recordThrottledAudit('action-run:approval_reused', {
             op: 'action-run', caller: 'agent', profile, target: actionName, approval: gates.join('+'), verdict: 'approval_reused',
@@ -4008,10 +4040,20 @@ export class BrokerCore {
           this.#recordThrottledAudit('action-run:code_later', { op: 'action-run', caller: 'agent', profile, target: actionName, approval: gates.join('+'), verdict: 'denied', detail: 'code_later' });
           return { status: 200, json: { ok: false, error: 'code_later' } };
         }
+        const view = this.#approvalView({ actionName, actionSpec, cleanArgs, candidates, gateInfo, pageHost: hostValue, page, pageNew });
+        // Members of the profile's chat may read the site and the name of the entry, but no user name and no group of the vault.
+        const pg = view.page;
+        const wantedChat = view.entries?.some((e) => e.user || e.group) || (page && mayHoldToken(page)) || pg?.unread || pg?.moreHosts || pg?.hosts.some((x) => isMoneyHost(x, this.#policy.money_hosts ?? null)) ? null
+          : this.#ownApprovalChat({ profile, actionName, actionSpec, cleanArgs, candidates, gateInfo, host: hostValue });
+        const dayFull = wantedChat !== null && this.#approvalEngine.sharedDayFull(profile);
+        const ownChat = dayFull ? null : wantedChat;
+        const here = ownChat !== null && ownChat === chatKey;
         let pending;
         try {
           pending = this.#approvalEngine.createPending({
             kind: 'action',
+            ...(actionSpec.approval_ttl_seconds ? { ttlMs: actionSpec.approval_ttl_seconds * 1000, named: true } : {}),
+            shared: ownChat !== null,
             action: actionName,
             target: actionName,
             profile,
@@ -4022,12 +4064,12 @@ export class BrokerCore {
             scriptHash: actionSpec.sha256,
             required: gates,
             choices: ambiguous ? candidates.length : 0,
-            view: this.#approvalView({ actionName, actionSpec, cleanArgs, candidates, gateInfo, pageHost: hostValue, page, pageNew }),
+            view,
           });
         } catch (err) {
           if (entryArg !== null) {
             // Same answer as a refused lookup: a full approval queue must not tell a hit from a miss.
-            return { status: 404, json: { ok: false, error: ENTRY_UNUSABLE_ERROR } };
+            return this.#entryUnusable(profile);
           }
           return { status: err?.status ?? 429, json: { ok: false, error: err.message } };
         }
@@ -4046,6 +4088,8 @@ export class BrokerCore {
             page,
             pageNewFor,
             tabUnread: false,
+            ownChat,
+            here, // asked in the chat of the agent, so that chat may read how it ended
             startedAt: null,
             levelText: level?.text ?? null,
             createdAt: this.#now(),
@@ -4058,7 +4102,13 @@ export class BrokerCore {
             outcome: null,
             completedAt: null,
             waiters: new Set(),
+            // The answer can come when no agent waits any more: its chat gets a line at the end.
+            late: Boolean(actionSpec.approval_ttl_seconds),
+            approved: false,
+            timer: null,
           });
+          this.#saveOpen(() => this.#openRequests.add({ id: pending.id, profile, chatKey, action: actionName, createdAt: this.#now(), here }, this.#approvalEngine.sharedAskTimes()));
+          this.#watchIntent(this.#actionIntents.get(pending.id));
         }
         if (ownerTurnVerified && !pending.satisfied.includes('owner-turn')) {
           this.#approvalEngine.satisfyOwnerTurn(pending.id);
@@ -4066,6 +4116,8 @@ export class BrokerCore {
         if (!pending.reused) {
           const notice = this.#approvalEngine.noticeFor(pending.id, {
             base2faUrl: this.#auth2faServer?.baseUrl ?? this.#policy.transport?.tailnet_origin,
+            chat: ownChat ? { key: ownChat, profile } : null,
+            moved: dayFull ? { profile, why: 'day-full' } : null,
           });
           this.emitNotice({ type: 'approval-required', ...notice, approvalId: pending.id });
         }
@@ -4094,6 +4146,8 @@ export class BrokerCore {
             satisfied: updated.satisfied,
             hasNoticeChannel: this.#hasNoticeChannel(),
             runsOnApproval: true,
+            ...(this.#actionIntents.get(pending.id)?.ownChat ? { asksInChat: true } : {}),
+            ...(actionSpec.approval_ttl_seconds ? { expiresAt: updated.expiresAt, ...(this.#actionIntents.get(pending.id)?.here ? { resultInChat: true } : {}) } : {}),
           },
         };
       }
@@ -4385,12 +4439,14 @@ export class BrokerCore {
     const levels = this.#policy.approval_levels ?? null;
     let level = null;
     let weak = false;
+    let money = false;
     let mustAsk = pageNew || Boolean(candidates && ['unchecked', 'unknown'].includes(pageCheckState(actionSpec)));
     if (candidates) {
       for (const c of candidates) {
         const own = this.#levelForLogin(actionName, actionSpec, c, host);
         level = stricterLevel(level, own.level);
         weak ||= own.weak;
+        money ||= own.money;
         if (!levels && own.asksEachTime) mustAsk = true;
       }
     } else if (levels) {
@@ -4402,12 +4458,70 @@ export class BrokerCore {
     let gates = level ? gatesForLevel(level, actionSpec.approval) : [...actionSpec.approval];
     const ambiguous = Boolean(candidates && candidates.length > 1);
     if (ambiguous) {
-      if (gates.includes('ask-2fa')) return { ambiguous2fa: true, gates, level, ambiguous, weak };
+      if (gates.includes('ask-2fa')) return { ambiguous2fa: true, gates, level, ambiguous, weak, money };
     }
     if ((ambiguous || mustAsk) && !gates.includes('ask') && !gates.includes('ask-2fa')) {
       gates = gates.includes('owner-turn') ? ['owner-turn', 'ask'] : ['ask'];
     }
-    return { gates, level, ambiguous, ambiguous2fa: false, mustAsk, weak };
+    return { gates, level, ambiguous, ambiguous2fa: false, mustAsk, weak, money };
+  }
+
+  /**
+   * The profile's own approval chat for this request, or null: the owner's private chat. Others can read that chat, so
+   * a bank, card or broker, a 2FA, and everything that is not certain stay private.
+   */
+  #ownApprovalChat({ profile, actionName, actionSpec, cleanArgs, candidates, gateInfo, host }) {
+    const chat = getProfilePolicy(this.#policy, profile)?.approval_chat;
+    if (!chat || gateInfo.money || !gateInfo.gates.includes('ask') || gateInfo.gates.includes('ask-2fa')) return null;
+    if (!candidates && actionSpec.money_in_approval_chat) return chat;
+    const moneyHosts = this.#policy.money_hosts ?? null;
+    const moneyTags = this.#policy.approval_levels?.money_tags;
+    const decoded = cleanArgs.map((a) => { try { return decodeURIComponent(a); } catch { return ''; } });
+    // A plain action has no entry that says what it is for: its names and arguments may.
+    const words = [actionName, ...actionSpec.secrets, ...cleanArgs, ...decoded].flatMap((s) => s.split(/[^\p{L}\p{N}.-]+/u));
+    if (words.some((w) => isMoneyHost(w.replace(/^[.-]+/, ''), moneyHosts))) return null;
+    const aliasesOf = (title) => {
+      const all = this.#policy.host_aliases;
+      const t = String(title ?? '').normalize('NFC');
+      return all && Object.hasOwn(all, t) ? all[t] : [];
+    };
+    try {
+      for (const ref of actionSpec.secrets) {
+        if (parseEntryRef(ref)) continue;
+        const stored = this.#vault.listEntryCandidates?.({ title: parseSecretRef(ref).entryName }) ?? [];
+        if (stored.some((c) => hasMoneyTag(c, moneyTags) || isMoneyLogin(c, { aliases: aliasesOf(c.title), moneyHosts }))) return null;
+      }
+    } catch {
+      return null;
+    }
+    // An entry with no site at all can be a bank too.
+    if (candidates && !host && candidates.some((c) => !entryUrlHost(c.url) && !c.angeliaHosts && aliasesOf(c.title).length === 0)) return null;
+    return chat;
+  }
+
+  /**
+   * Angelia started again: it cannot take a swipe on a message from before, and such a message has no code. So each
+   * open request that was asked in a profile's own chat is asked again in the private chat. One that still waits in the
+   * queue was not sent, and goes out as usual.
+   */
+  /** The plugin could not ask this request in the profile's own chat: that chat has not seen it. */
+  #askedInPrivate(id) {
+    const intent = typeof id === 'string' ? this.#actionIntents.get(id) : null;
+    if (!intent?.ownChat) return;
+    intent.ownChat = null;
+    intent.here = false;
+    this.#approvalEngine.notShared(id);
+    this.#saveOpen(() => this.#openRequests.notHere(id, this.#approvalEngine.sharedAskTimes()));
+  }
+
+  #askAgainInPrivate() {
+    const waiting = new Set(this.#daemonNotices.map((n) => n.approvalId));
+    for (const intent of this.#actionIntents.values()) {
+      if (!intent.ownChat || waiting.has(intent.id) || this.#approvalEngine.getPending(intent.id)?.status !== 'pending') continue;
+      intent.ownChat = null;
+      const notice = this.#approvalEngine.noticeFor(intent.id, { moved: { profile: intent.profile, why: 'restart' } });
+      this.emitNotice({ type: 'approval-required', ...notice, approvalId: intent.id });
+    }
   }
 
   /** A request with the owner's yes that has not run, for the same arguments and page. */
@@ -5027,13 +5141,106 @@ export class BrokerCore {
     intent.state = 'done';
     intent.outcome = outcome;
     intent.completedAt = this.#now();
+    clearTimeout(intent.timer);
+    // The owner heard how it ended, so its approval is over too: the same id can never start a run.
+    this.#approvalEngine.end(intent.id);
     this.#notifyIntent(intent);
+    if (!intent.late) {
+      this.#saveOpen(() => this.#openRequests.remove([intent.id]));
+      return;
+    }
+    // Nobody may ever fetch it, so it must not count as an uncollected run.
+    if (intent.rec) this.#runs.delete(intent.rec.id);
+    const kept = [...this.#actionIntents.values()].filter((x) => x.late && x.state === 'done' && x.profile === intent.profile)
+      .sort((a, b) => a.completedAt - b.completedAt);
+    for (const x of kept.slice(0, -MAX_LATE_RESULTS_PER_PROFILE)) this.#actionIntents.delete(x.id);
+    this.emitNotice({
+      type: 'request-ended',
+      ...requestEndNotice({ action: intent.actionName, ref: requestRef(intent.id), how: this.#howEnded(intent), exitCode: outcome.json?.exitCode ?? null, profile: intent.here ? null : intent.profile }),
+      // `here` false: the chat of the agent may read it only when it is the owner's private chat, which the plugin knows.
+      post: { key: intent.chatKey, profile: intent.profile, here: intent.here },
+      endOf: [intent.id],
+    });
+  }
+
+  /** The one answer for every vault entry that cannot be asked about. At the limit of the profile's own chat it says so, for a miss too. */
+  #entryUnusable(profile) {
+    // After the limit of a day an entry that is there is asked in private, so a miss gets the usual answer.
+    const limit = getProfilePolicy(this.#policy, profile)?.approval_chat && !this.#approvalEngine.sharedDayFull(profile) ? this.#approvalEngine.sharedLimit(profile) : null;
+    return limit ? { status: 429, json: { ok: false, error: limit } } : { status: 404, json: { ok: false, error: ENTRY_UNUSABLE_ERROR } };
+  }
+
+  /** The end of a request in one word of requestEndNotice. */
+  #howEnded({ outcome: { status, json }, approved, rec }) {
+    if (status === 200) return json.ok ? 'done' : json.timedOut ? 'timeout' : 'failed';
+    if (json.status === 'denied') return 'denied';
+    if (status === 410) return approved ? 'unused' : 'expired';
+    if (status === 423) return 'locked';
+    if (status === 409) return 'changed';
+    return rec ? 'unknown' : 'not-run';
+  }
+
+  /** After a failed write a restart cannot name the request: the owner hears it once. @returns {boolean} is it on disk? */
+  #saveOpen(change) {
+    try {
+      change();
+      this.#openRequestsUnsaved = false;
+      return true;
+    } catch (err) {
+      logMetadataOnly('core', 'open-requests-save-failed', err);
+      if (this.#openRequestsUnsaved) return false;
+      this.#openRequestsUnsaved = true;
+      this.emitNotice({ type: 'open-requests-save-failed', text: 'Secrets: the list of open requests could not be saved. After a restart of the service nobody hears which requests were lost. Until it can, no approved request runs.' });
+      return false;
+    }
+  }
+
+  /** These lines are out, so a restart need not say them again. */
+  #linesOut(notices) {
+    const ids = notices.flatMap((n) => n.endOf ?? []);
+    if (ids.length > 0) this.#saveOpen(() => this.#openRequests.remove(ids));
+  }
+
+  /** Once at the start: what the broker before this one left open. A chat hears of what was asked in it; the owner's private chat, of the rest. */
+  reportLostRequests() {
+    const chats = new Map();
+    for (const r of this.#openRequests.list()) {
+      const k = r.here ? JSON.stringify([r.profile, r.chatKey]) : '';
+      chats.set(k, [...(chats.get(k) ?? []), { ...r, ref: requestRef(r.id) }]);
+    }
+    for (const [k, all] of chats) {
+      const post = k ? { key: all[0].chatKey, profile: all[0].profile, here: true } : null;
+      const list = post ? all.map(({ profile: _said, ...r }) => r) : all;
+      this.emitNotice({
+        type: 'requests-lost',
+        ...lostRequestsNotice({ waiting: list.filter((r) => !r.started), running: list.filter((r) => r.started) }),
+        ...(post ? { post } : {}),
+        endOf: list.map((r) => r.id),
+      });
+    }
+  }
+
+  /** Nobody may be waiting for this request: look again when its time ends, or soon when it could not start yet. */
+  #watchIntent(intent) {
+    clearTimeout(intent.timer);
+    if (intent.state !== 'pending' || this.#shuttingDown) return;
+    const ap = this.#approvalEngine.getPending(intent.id);
+    const retry = intent.late && ap?.status === 'approved';
+    const ms = retry ? START_RETRY_MS : Math.max(0, (ap?.expiresAt ?? 0) - this.#now()) + 1_000;
+    intent.timer = setTimeout(() => {
+      if (this.#shuttingDown) return;
+      this.#refreshIntent(intent);
+      const now = intent.state === 'pending' && intent.late ? this.#approvalEngine.getPending(intent.id) : null;
+      if (now?.status === 'approved') void this.#onActionApproved(now);
+      else this.#watchIntent(intent);
+    }, ms);
+    intent.timer.unref?.();
   }
 
   #pruneIntents() {
     const t = this.#now();
     for (const [id, intent] of this.#actionIntents.entries()) {
-      if (intent.state === 'done' && t - intent.completedAt > RUN_RETENTION_MS) {
+      if (intent.state === 'done' && t - intent.completedAt > (intent.late ? LATE_RESULT_MS : RUN_RETENTION_MS)) {
         this.#actionIntents.delete(id);
       } else if (intent.state === 'pending') {
         this.#refreshIntent(intent);
@@ -5111,6 +5318,7 @@ export class BrokerCore {
     const intent = this.#actionIntents.get(summary.id);
     if (!intent || intent.state !== 'pending') return;
     intent.state = 'starting';
+    intent.approved = true;
     intent.startedAt = this.#now();
     try {
       await this.#runApprovedIntent(intent, summary);
@@ -5128,6 +5336,7 @@ export class BrokerCore {
       intent.state = 'pending';
       intent.blocked = blocked;
       this.#notifyIntent(intent);
+      this.#watchIntent(intent);
     };
     const busyFirst = this.#checkRunCapacity(intent.profile) ?? this.#checkRunRateLimit(intent.profile, { record: false });
     if (busyFirst) {
@@ -5197,6 +5406,16 @@ export class BrokerCore {
       changed();
       return;
     }
+    // Hours can lie between the request and the yes. Before the next check, which reads the vault.
+    if (!this.#vault.isUnlocked()) {
+      fail(423, VAULT_LOCKED_ERROR);
+      return;
+    }
+    // Asked in a chat that this request may not go to any more: the yes may come from there.
+    if (intent.ownChat && this.#ownApprovalChat({ profile: intent.profile, actionName: intent.actionName, actionSpec, cleanArgs: intent.cleanArgs, candidates: fresh, gateInfo: now, host: intent.hostValue }) !== intent.ownChat) {
+      changed();
+      return;
+    }
     // Again: another run may have started during the read.
     const busy = this.#checkWebLogins(actionSpec, intent.profile) ?? this.#checkRunCapacity(intent.profile) ?? this.#checkRunRateLimit(intent.profile, { record: false });
     if (busy) {
@@ -5240,6 +5459,11 @@ export class BrokerCore {
       }
     }
     intent.state = 'running';
+    // Before the start: after a crash it must never read as "did not run".
+    if (!this.#saveOpen(() => this.#openRequests.start(intent.id))) {
+      fail(503, 'the state folder of the secrets service cannot be written, so nothing runs; tell the owner');
+      return;
+    }
     const started = await this.#startActionRun({
       profile: intent.profile,
       chatKey: intent.chatKey,
