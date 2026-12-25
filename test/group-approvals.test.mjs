@@ -69,7 +69,7 @@ const action = (script, extra) => `    script: ${script}\n    sha256: ${sha256He
 const ANY = 'allow_args: ["[^\\\\x00-\\\\x1f]{1,200}"]';
 
 /** `chat`: the new key of the profile ops; `ttl`: the new key of the action deploy. */
-const policyText = (dir, script, { chat = GROUP, ttl = null, top = '', levels = '', deploy = '', pay = '', login = '', transport = '' } = {}) => `version: 1
+const policyText = (dir, script, { chat = GROUP, ttl = null, top = '', levels = '', deploy = '', pay = '', login = '', loginSecrets = '"$ENTRY#Password"', transport = '' } = {}) => `version: 1
 owners: ["${OWNER}", "whatsapp:${LID}@lid"]
 vault: {backend: kdbx, path: ${join(dir, 'v.kdbx')}, unlock: sealed, read_only: true}
 ${transport}${top}actions:
@@ -80,7 +80,7 @@ ${action(script, `    secrets: [PAY_KEY]\n    ${ANY}\n    approval: ask\n${pay}`
   strong:
 ${action(script, `    secrets: [API_KEY]\n    ${ANY}\n    approval: ask-2fa\n`)}
   login:
-${action(script, `    entry_arg: 0\n    host_arg: 1\n    secrets: ["$ENTRY#Password"]\n    ${ANY}\n    approval: ask\n${login}`)}
+${action(script, `    entry_arg: 0\n    host_arg: 1\n    secrets: [${loginSecrets}]\n    ${ANY}\n    approval: ask\n${login}`)}
   use-entry:
 ${action(script, `    entry_arg: 0\n    secrets: ["$ENTRY#Password"]\n    ${ANY}\n    approval: ask\n`)}
 profiles:
@@ -886,7 +886,7 @@ let s = ''; process.stdin.on('data', (d) => { s += d; }); process.stdin.on('end'
 
 test('L6: the broker sends such a page to the private chat, and a plain one to the group', async (t) => {
   let url = 'https://site.example/login';
-  const h = await setup(t, { policy: { login: '    tab_arg: 2\n' }, broker: { readTabUrl: async () => url } });
+  const h = await setup(t, { policy: { login: '    tab_arg: 2\n', loginSecrets: '"$ENTRY#Password", "$ENTRY#AngeliaPage?"' }, broker: { readTabUrl: async () => url } });
   const at = async () => { const a = await h.ask('login', ['Site', 'site.example', '7']); assert.equal(a.r.status, 'approval_required', JSON.stringify(a.r)); return a.msgs.map((m) => m.key); };
   assert.deepEqual(await at(), [GROUP]);
   url = 'https://site.example/reset/8f3a9c1b2d';
