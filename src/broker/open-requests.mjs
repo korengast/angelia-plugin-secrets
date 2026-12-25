@@ -9,7 +9,8 @@ const MAX_RECORDS = 256;
 /** After a longer stop nobody waits for the line any more. */
 const KEEP_MS = 48 * 3_600_000;
 
-/** @typedef {{ id: string, profile: string, chatKey: string, action: string, createdAt: number, started: boolean }} OpenRequest */
+/** `here`: it was asked in the chat of the agent itself, so that chat may read about it. */
+/** @typedef {{ id: string, profile: string, chatKey: string, action: string, createdAt: number, started: boolean, here: boolean }} OpenRequest */
 
 /** Owner-only file (0600) in the broker's state folder. Without a path it lives in memory only. */
 export class OpenRequestStore {
@@ -46,7 +47,7 @@ export class OpenRequestStore {
       for (const r of doc.requests) {
         if (!/^[0-9a-f]{32}$/.test(r?.id) || ['profile', 'chatKey', 'action'].some((k) => typeof r[k] !== 'string') || !Number.isFinite(r.createdAt)) throw new Error('damaged record');
         if (this.#now() - r.createdAt > KEEP_MS) continue;
-        this.#open.set(r.id, { id: r.id, profile: r.profile, chatKey: r.chatKey, action: r.action, createdAt: r.createdAt, started: r.started === true });
+        this.#open.set(r.id, { id: r.id, profile: r.profile, chatKey: r.chatKey, action: r.action, createdAt: r.createdAt, started: r.started === true, here: r.here === true });
       }
       return null;
     } catch (err) {
@@ -59,9 +60,9 @@ export class OpenRequestStore {
     return [...this.#open.values()].map((r) => ({ ...r }));
   }
 
-  /** The three below throw when the file cannot be written; the change then holds in memory. */
-  add({ id, profile, chatKey, action, createdAt }) {
-    this.#open.set(id, { id, profile, chatKey: chatKey ?? '', action, createdAt, started: false });
+  /** The four below throw when the file cannot be written; the change then holds in memory. */
+  add({ id, profile, chatKey, action, createdAt, here }) {
+    this.#open.set(id, { id, profile, chatKey: chatKey ?? '', action, createdAt, started: false, here });
     while (this.#open.size > MAX_RECORDS) this.#open.delete(this.#open.keys().next().value);
     this.#save();
   }
@@ -70,6 +71,13 @@ export class OpenRequestStore {
     const r = this.#open.get(id);
     if (!r || r.started) return;
     r.started = true;
+    this.#save();
+  }
+
+  notHere(id) {
+    const r = this.#open.get(id);
+    if (!r?.here) return;
+    r.here = false;
     this.#save();
   }
 

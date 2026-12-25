@@ -11,7 +11,7 @@ import {
   writeFileAtomicSafe,
 } from './security/fs-safe.mjs';
 import { zeroBuffer } from './storage/vault.mjs';
-import { aboutTime, renderApproval } from './approval-text.mjs';
+import { aboutTime, renderApproval, shownArg } from './approval-text.mjs';
 import { SYSTEMD_UNIT_RE } from './policy.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -34,6 +34,11 @@ const MAX_PROFILE_PENDING = 8;
 // Requests that wait for hours: fewer, so they leave room for a login or another short request of the same profile.
 const LONG_TTL_MS = 15 * 60_000;
 const MAX_PROFILE_LONG_PENDING = 5;
+// Requests asked in a profile's own chat, which others read: at once, and in one day. Counted apart, so they never use up
+// the room of what the same profile asks in private.
+const MAX_SHARED_PENDING = 5;
+const MAX_SHARED_PER_DAY = 40;
+const DAY_MS = 24 * 3_600_000;
 const CREATE_RATE_WINDOW_MS = 10 * 60_000;
 const CREATE_RATE_LIMIT = 5;
 const MAX_CREATE_RATE_KEYS = 256;
@@ -1232,7 +1237,7 @@ export function formatApprovalArgsDisplay(args = []) {
       throw err;
     }
     // First-strong isolates (U+2068..U+2069): a right-to-left argument cannot reorder its neighbours.
-    parts.push(`[${i + 1}]=\u2068${JSON.stringify(a)}\u2069`);
+    parts.push(`[${i + 1}]=\u2068${shownArg(a)}\u2069`);
   }
   const formatted = `(${args.length} args) ${parts.join(' ')}`;
   if (formatted.length > MAX_APPROVAL_ARGS_DISPLAY_CHARS) {
@@ -1252,6 +1257,8 @@ export class ApprovalEngine {
   #pending = new Map();
   #globalFailedAskTimestamps = [];
   #createTimestamps = new Map();
+  /** Profile -> [request id, time] of what was asked in its own chat in the last day. */
+  #sharedAsks = new Map();
   #onApproved = null;
 
   /** @param {Record<string, any>} [opts0] */
@@ -1268,6 +1275,31 @@ export class ApprovalEngine {
     const rateKey = String(profile || 'unknown').slice(0, 64);
     const recent = (this.#createTimestamps.get(rateKey) ?? []).filter((ts) => t - ts < CREATE_RATE_WINDOW_MS);
     return recent.length >= CREATE_RATE_LIMIT;
+  }
+
+  /** Why this profile may not ask in its own chat now, or null. */
+  sharedLimit(profile) {
+    const t = this.#now();
+    const day = (this.#sharedAsks.get(profile) ?? []).filter(([, at]) => t - at < DAY_MS);
+    if (day.length > 0) this.#sharedAsks.set(profile, day);
+    else this.#sharedAsks.delete(profile);
+    if (day.length >= MAX_SHARED_PER_DAY) return `profile "${profile}" has asked ${MAX_SHARED_PER_DAY} times in its approval chat in the last 24 hours, which is the limit; try again in ${aboutTime(day[0][1] + DAY_MS - t, 'en')}`;
+    const open = [...this.#pending.values()].filter((e) => e.shared && e.profile === profile && e.status === 'pending' && t <= e.expiresAt).length;
+    return open >= MAX_SHARED_PENDING ? `profile "${profile}" already has ${MAX_SHARED_PENDING} open requests in its approval chat, which is the limit; wait until an owner has answered one` : null;
+  }
+
+  /** It went to the private chat after all. */
+  notShared(id) {
+    const entry = this.#pending.get(id);
+    if (!entry?.shared) return;
+    entry.shared = false;
+    this.#sharedAsks.set(entry.profile, (this.#sharedAsks.get(entry.profile) ?? []).filter(([x]) => x !== id));
+  }
+
+  /** The request is over for good, whatever its answer was: this approval can never start a run. */
+  end(id) {
+    const entry = this.#pending.get(id);
+    if (entry && (entry.status === 'pending' || entry.status === 'approved')) entry.status = 'ended';
   }
 
   /** Called once (on a later tick) when a challenge reaches "approved", by any gate. */
@@ -1312,6 +1344,7 @@ export class ApprovalEngine {
     required = ['ask'],
     ttlMs = CHALLENGE_TTL_MS,
     choices = 0,
+    shared = false, // asked in the profile's own chat
     named = false, // the message has the start of the id, for a later line about this request
     view = null, // what the message says (approval-text.mjs); null: only the action and its arguments
   }) {
@@ -1336,7 +1369,7 @@ export class ApprovalEngine {
         activeTotal++;
         if (existing.profile === profile) {
           activeProfile++;
-          if (existing.ttlMs > LONG_TTL_MS) activeLong++;
+          if (existing.ttlMs > LONG_TTL_MS && existing.shared === shared) activeLong++;
         }
         if (
           existing.kind === kind &&
@@ -1366,6 +1399,8 @@ export class ApprovalEngine {
       throw err;
     }
 
+    const sharedLimit = shared ? this.sharedLimit(profile) : null;
+    if (sharedLimit) throw Object.assign(new Error(sharedLimit), { status: 429 });
     if (ttlMs > LONG_TTL_MS && activeLong >= MAX_PROFILE_LONG_PENDING) {
       throw Object.assign(new Error(`profile "${profile}" already has ${MAX_PROFILE_LONG_PENDING} open requests with a long approval time; wait until the owner has answered one`), { status: 429 });
     }
@@ -1404,6 +1439,7 @@ export class ApprovalEngine {
       code: required.includes('ask') ? generateApprovalCode() : null,
       verifyToken: required.includes('ask-2fa') ? randomBytes(32).toString('hex') : null,
       webauthnChallenge: required.includes('ask-2fa') ? randomBytes(32).toString('base64url') : null,
+      shared,
       failedAskAttempts: 0,
       failed2faAttempts: 0,
       createdAt: t,
@@ -1421,6 +1457,7 @@ export class ApprovalEngine {
       throw Object.assign(new Error('choosing among several entries needs the ask gate'), { status: 409 });
     }
     this.#pending.set(id, entry);
+    if (shared) this.#sharedAsks.set(profile, [...(this.#sharedAsks.get(profile) ?? []), [id, t]]);
     return { ...this.#publicSummary(entry), reused: false };
   }
 

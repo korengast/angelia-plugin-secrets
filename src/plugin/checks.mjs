@@ -337,8 +337,9 @@ function pluginOn(cfg, route) {
  * Why the requests of a profile cannot be asked in its own approval chat (policy.profiles.<name>.approval_chat), as a
  * key of MOVED_WHY (swipe-answers.mjs), or null. The core and the sender of each answer are checked again later.
  */
-export function profileChatProblem(cfg, { chat, profile, owners, canSwipe }) {
+export function profileChatProblem(cfg, { chat, profile, owners, canSwipe, canTell = true }) {
   if (!canSwipe) return 'no-swipe';
+  if (!canTell && chat.startsWith('whatsapp:')) return 'no-kind';
   const bare = (x) => String(x).replace(/@(?:s\.whatsapp\.net|lid)$/, '');
   const routes = Array.isArray(cfg?.routes) ? cfg.routes : [];
   const at = (key) => routes.find((r) => (r.thread ? `${r.platform}:${r.chat}:${r.thread}` : `${r.platform}:${r.chat}`) === key);
@@ -347,17 +348,43 @@ export function profileChatProblem(cfg, { chat, profile, owners, canSwipe }) {
   if (!route) return 'no-route';
   if (route.profile !== profile) return 'other-profile';
   if (pluginOn(cfg, route) !== true) return 'off';
-  // In a group the core gives the plugin only the replies of the owners of the route.
-  const mine = new Set((owners ?? []).map(bare));
-  return isGroupKey(chat) && !(route.owners ?? []).some((o) => mine.has(`${route.platform}:${bare(o)}`)) ? 'no-owner' : null;
+  // A private chat is of one person. In a group the core gives the plugin only the replies of the owners of the route.
+  if (!isGroupKey(chat) && route.dm_owner === false) return 'no-owner';
+  const people = isGroupKey(chat) ? (route.owners ?? []).map((o) => `${route.platform}:${o}`) : [topic ?? chat];
+  const kind = (x) => /@(s\.whatsapp\.net|lid)$/.exec(x)?.[1] ?? null;
+  const unclear = unclearOwners(cfg, owners);
+  const is = (o, person) => bare(o) === bare(person) &&
+    // The digits of a route's owner can be both; those of a private chat without a server are a phone number.
+    (!person.startsWith('whatsapp:') || (kind(person) ?? (isGroupKey(chat) ? kind(o) : null) ?? 's.whatsapp.net') === (kind(o) ?? 's.whatsapp.net'));
+  if ((owners ?? []).some((o) => !unclear.includes(o) && people.some((x) => is(o, x)))) return null;
+  return (owners ?? []).some((o) => kind(o) === null && people.some((x) => bare(o) === bare(x))) ? 'unclear-owner' : 'no-owner';
+}
+
+/** Owners written as a number without a server, which the same table shows to be a lid (123@lid). In a chat that others read, they do not count. */
+function unclearOwners(cfg, owners) {
+  const routes = Array.isArray(cfg?.routes) ? cfg.routes : [];
+  const ids = [
+    ...routes.filter((r) => r.platform === 'whatsapp').flatMap((r) => [r.chat, ...(r.owners ?? []), ...(r.allow_from ?? [])]),
+    ...[...(owners ?? []), ...(cfg?.turn_origin?.owners ?? []), cfg?.defaults?.handoff, cfg?.plugins?.secrets?.config?.approval_chat].map((x) => String(x ?? '').replace(/^whatsapp:/, '')),
+  ];
+  const lids = new Set(ids.filter((x) => /^\d+@lid$/.test(x)).map((x) => `whatsapp:${x.slice(0, -4)}`));
+  return (owners ?? []).filter((o) => lids.has(o));
+}
+
+/** Does this Angelia say if a WhatsApp sender is a phone number or a lid? Since 0.4.52. */
+export function saysSenderKind(version) {
+  const v = /^(\d+)\.(\d+)\.(\d+)/.exec(String(version ?? ''))?.slice(1).map(Number);
+  return Boolean(v) && (v[0] - 0 || v[1] - 4 || v[2] - 52) >= 0;
 }
 
 /** One line for each profile whose approval chat cannot be used. `profiles`: of the broker's /config-summary. */
-export function profileChatLines(cfg, profiles, { owners, canSwipe }) {
+export function profileChatLines(cfg, profiles, { owners, canSwipe, canTell = true }) {
   return Object.entries(profiles ?? {}).flatMap(([profile, p]) => {
     if (typeof p?.approvalChat !== 'string') return [];
-    const why = profileChatProblem(cfg, { chat: p.approvalChat, profile, owners, canSwipe });
-    return why ? [`approvals of profile "${profile}" go to the private chat and not to ${p.approvalChat}: ${MOVED_WHY.en[why]}`] : [];
+    const why = profileChatProblem(cfg, { chat: p.approvalChat, profile, owners, canSwipe, canTell });
+    const lost = why || !p.approvalChat.startsWith('whatsapp:') ? [] : unclearOwners(cfg, owners).filter((o) => !owners.includes(`${o}@lid`));
+    return why ? [`approvals of profile "${profile}" go to the private chat and not to ${p.approvalChat}: ${MOVED_WHY.en[why]}`]
+      : lost.map((o) => `owner "${o}" is a lid, so it does not count in the approval chat of profile "${profile}": add "${o}@lid" to owners of the plugin and of the policy`);
   });
 }
 
@@ -530,7 +557,7 @@ export async function checkSecretsConfig(cfg, stateDir, pluginConfig = {}, opts 
     if (problem) issues.push(`secrets plugin: approval_chat "${approvalChat}" ${problem}${end}`);
   }
 
-  issues.push(...profileChatLines(cfg, brokerSummary?.profiles, { owners, canSwipe: opts.canSwipe !== false }).map((l) => `secrets plugin: ${l}`));
+  issues.push(...profileChatLines(cfg, brokerSummary?.profiles, { owners, canSwipe: opts.canSwipe !== false, canTell: opts.canTell !== false }).map((l) => `secrets plugin: ${l}`));
 
   const originGroup = cfg?.turn_origin?.socket?.group;
   const brokerGroup = pluginConfig.broker_group ?? 'angelia-secrets';

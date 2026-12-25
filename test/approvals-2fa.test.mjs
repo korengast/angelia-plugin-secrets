@@ -75,7 +75,7 @@ test('routine ask enforces 80-bit codes, server-side lockout, lossless display, 
     ttlMs: 60_000,
   });
   const longNotice = engine.renderNotice(longButReviewable.id);
-  assert.equal(longNotice.includes('[2]=\u2068"--to=attacker@evil.example"\u2069'), true);
+  assert.equal(longNotice.includes('[2]=\u2068`"--to=attacker@evil.example"`\u2069'), true);
   assert.throws(
     () => engine.createPending({
       kind: 'action',
@@ -128,7 +128,7 @@ test('routine ask enforces 80-bit codes, server-side lockout, lossless display, 
 
   const notice = engine.renderNotice(pending.id);
   assert.equal(notice.includes('/secret approve '), true);
-  assert.equal(notice.includes('[1]=\u2068"--dry-run"\u2069'), true);
+  assert.equal(notice.includes('[1]=\u2068`"--dry-run"`\u2069'), true);
   const code = /\/secret approve ([A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4})/.exec(notice)[1];
 
   // Global ask throttle (10 failures -> 429) alerts at 5 and 10 WITHOUT locking unrelated open approvals!

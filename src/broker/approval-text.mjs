@@ -14,6 +14,15 @@ export const LANGS = Object.freeze(['en', 'he']);
 const iso = (s) => `⁨${s}⁩`;
 // A code span, so a chat shows * _ ~ as they are; a ` inside would close it.
 const code = (s) => iso(`\`${String(s).replaceAll('`', '%60')}\``);
+
+const BLANK = /`|(?! )\p{Zs}|(?<![\p{Extended_Pictographic}\p{Emoji_Modifier}0-9#*])\uFE0F|(?!\uFE0F)\p{Default_Ignorable_Code_Point}|\u2800| {3,}/gu;
+/**
+ * A text of the agent, exactly and in one form only: a JSON string. What a chat would hide or use as a mark is written
+ * as \uXXXX: a backtick, each space other than the plain one, each invisible character, and three or more spaces in a
+ * row, which could push the rest to a new line that looks like one of ours. In a code span the chat leaves * _ ~ alone.
+ */
+export const shownArg = (s) => JSON.stringify(String(s)).replace(BLANK, (x) => x.split('').map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`).join(''));
+
 // The start of a line that must read from right to left also when its first word is Latin.
 const RTL = '‏';
 
@@ -208,7 +217,7 @@ function render(lang, r) {
   }
   if (r.required.includes('owner-turn') && !r.satisfied.includes('owner-turn')) lines.push(t.ownerTurn);
   // Below every line of ours, so the text of an agent cannot stand in for one of them.
-  if (v.args?.length) lines.push(`${r.kind === 'action' ? t.agentArgs : t.args}: ${v.args.map((a) => `[${a.n}]=${iso(JSON.stringify(a.text))}`).join(' ')}`);
+  if (v.args?.length) lines.push(`${r.kind === 'action' ? t.agentArgs : t.args}: ${v.args.map((a) => `[${a.n}]=${iso(`\`${shownArg(a.text)}\``)}`).join(' ')}`);
   return { body: lines.join('\n'), ...end, subject: head, time };
 }
 
@@ -303,9 +312,9 @@ export function requestEndNotice({ action, ref, how, exitCode = null }) {
   return both(`Secrets: ${e}`, `כספת: ${h}`);
 }
 
-/** The service started again: the requests of one chat that it lost. `running`: these had started. */
+/** The service started again: the requests of one chat that it lost. `running`: these had started. `profile` of one: name it too. */
 export function lostRequestsNotice({ waiting, running }) {
-  const names = (list, word) => list.map((r) => `${clean(r.action)} (${word} ${clean(r.ref)})`).join(', ');
+  const names = (list, word) => list.map((r) => `${r.profile ? `${clean(r.profile)}: ` : ''}${clean(r.action)} (${word} ${clean(r.ref)})`).join(', ');
   const en = [];
   const he = [];
   if (waiting.length > 0) {

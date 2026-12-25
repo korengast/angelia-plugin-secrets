@@ -44,7 +44,7 @@ import {
 import { AUTO_ENTRY, entryUrlHost, portThatBlocks, gatesForLevel, hasMoneyTag, hostFit, isExactFit, isMoneyHost, isMoneyLogin, isTopLevelDomain, isValidHostArg, levelForLogin, parseApprovalLevel, resolveApprovalLevel, stricterLevel } from './entry-select.mjs';
 import { pageCheckState } from './login-script.mjs';
 import { OpenRequestStore } from './open-requests.mjs';
-import { LoginPageStore, argsAuditText, pageAuditText, pageForMessage, parseLoginPage } from './login-pages.mjs';
+import { LoginPageStore, argsAuditText, mayHoldToken, pageAuditText, pageForMessage, parseLoginPage } from './login-pages.mjs';
 import { codeIsLate, runWebLogin, parseLoginAddress } from './web-login.mjs';
 import { SELECTOR_FIELDS } from './login-action.mjs';
 import { unixSocketJsonRequest } from '../shared/http-transport.mjs';
@@ -557,7 +557,8 @@ export class BrokerCore {
     const toRelay = () => {
       this.#daemonNotices.push(daemonItem);
       if (this.#daemonNotices.length > MAX_NOTICE_QUEUE) {
-        this.#daemonNotices.shift();
+        // A line that never goes out must not come back after a restart as news.
+        this.#linesOut([this.#daemonNotices.shift()]);
       }
     };
     if (!this.#policy.transport?.notice_script || securityAlert) toRelay();
@@ -1579,6 +1580,10 @@ export class BrokerCore {
         this.#daemonNotices = this.#daemonNotices.filter((n) => !ackSet.has(n.id));
         const acked = before - this.#daemonNotices.length;
         return { status: 200, json: { ok: true, acked, remaining: this.#daemonNotices.length } };
+      }
+      if (Array.isArray(body?.movedIds)) {
+        for (const id of body.movedIds) this.#askedInPrivate(id);
+        return { status: 200, json: { ok: true } };
       }
       if (body?.started === true) this.#askAgainInPrivate();
       this.#pruneIntents();
@@ -3927,7 +3932,7 @@ export class BrokerCore {
       const sel = this.#selectEntryCandidates(actionSpec, entryRaw, hostValue);
       if (!sel.ok) {
         this.#recordEntryMiss(profile, actionName, sel.reason ?? 'refused');
-        return { status: sel.status, json: { ok: false, error: sel.error } };
+        return sel.status === 404 ? this.#entryUnusable(profile) : { status: sel.status, json: { ok: false, error: sel.error } };
       }
       candidates = sel.candidates;
     }
@@ -3943,7 +3948,7 @@ export class BrokerCore {
     if (gateInfo.ambiguous2fa) {
       // Same answer as a refused lookup (no oracle); the audit row says why.
       this.#recordEntryMiss(profile, actionName, 'several entries fit and the level is 2fa');
-      return { status: 404, json: { ok: false, error: ENTRY_UNUSABLE_ERROR } };
+      return this.#entryUnusable(profile);
     }
     const { level, ambiguous } = gateInfo;
     let gates = gateInfo.gates;
@@ -4031,13 +4036,14 @@ export class BrokerCore {
         const view = this.#approvalView({ actionName, actionSpec, cleanArgs, candidates, gateInfo, pageHost: hostValue, page, pageNew });
         // Members of the profile's chat may read the site and the name of the entry, but no user name and no group of the vault.
         const pg = view.page;
-        const ownChat = view.entries?.some((e) => e.user || e.group) || pg?.unread || pg?.moreHosts || pg?.hosts.some((x) => isMoneyHost(x, this.#policy.money_hosts ?? null)) ? null
+        const ownChat = view.entries?.some((e) => e.user || e.group) || (page && mayHoldToken(page)) || pg?.unread || pg?.moreHosts || pg?.hosts.some((x) => isMoneyHost(x, this.#policy.money_hosts ?? null)) ? null
           : this.#ownApprovalChat({ profile, actionName, actionSpec, cleanArgs, candidates, gateInfo, host: hostValue });
         let pending;
         try {
           pending = this.#approvalEngine.createPending({
             kind: 'action',
             ...(actionSpec.approval_ttl_seconds ? { ttlMs: actionSpec.approval_ttl_seconds * 1000, named: true } : {}),
+            shared: ownChat !== null,
             action: actionName,
             target: actionName,
             profile,
@@ -4053,7 +4059,7 @@ export class BrokerCore {
         } catch (err) {
           if (entryArg !== null) {
             // Same answer as a refused lookup: a full approval queue must not tell a hit from a miss.
-            return { status: 404, json: { ok: false, error: ENTRY_UNUSABLE_ERROR } };
+            return this.#entryUnusable(profile);
           }
           return { status: err?.status ?? 429, json: { ok: false, error: err.message } };
         }
@@ -4090,7 +4096,7 @@ export class BrokerCore {
             approved: false,
             timer: null,
           });
-          this.#saveOpen(() => this.#openRequests.add({ id: pending.id, profile, chatKey, action: actionName, createdAt: this.#now() }));
+          this.#saveOpen(() => this.#openRequests.add({ id: pending.id, profile, chatKey, action: actionName, createdAt: this.#now(), here: ownChat !== null && ownChat === chatKey }));
           this.#watchIntent(this.#actionIntents.get(pending.id));
         }
         if (ownerTurnVerified && !pending.satisfied.includes('owner-turn')) {
@@ -4486,6 +4492,15 @@ export class BrokerCore {
    * open request that was asked in a profile's own chat is asked again in the private chat. One that still waits in the
    * queue was not sent, and goes out as usual.
    */
+  /** The plugin could not ask this request in the profile's own chat: that chat has not seen it. */
+  #askedInPrivate(id) {
+    const intent = typeof id === 'string' ? this.#actionIntents.get(id) : null;
+    if (!intent?.ownChat) return;
+    intent.ownChat = null;
+    this.#approvalEngine.notShared(id);
+    this.#saveOpen(() => this.#openRequests.notHere(id));
+  }
+
   #askAgainInPrivate() {
     const waiting = new Set(this.#daemonNotices.map((n) => n.approvalId));
     for (const intent of this.#actionIntents.values()) {
@@ -5114,6 +5129,8 @@ export class BrokerCore {
     intent.outcome = outcome;
     intent.completedAt = this.#now();
     clearTimeout(intent.timer);
+    // The owner heard how it ended, so its approval is over too: the same id can never start a run.
+    this.#approvalEngine.end(intent.id);
     this.#notifyIntent(intent);
     if (!intent.late) {
       this.#saveOpen(() => this.#openRequests.remove([intent.id]));
@@ -5132,6 +5149,12 @@ export class BrokerCore {
     });
   }
 
+  /** The one answer for every vault entry that cannot be asked about. At the limit of the profile's own chat it says so, for a miss too. */
+  #entryUnusable(profile) {
+    const limit = getProfilePolicy(this.#policy, profile)?.approval_chat ? this.#approvalEngine.sharedLimit(profile) : null;
+    return limit ? { status: 429, json: { ok: false, error: limit } } : { status: 404, json: { ok: false, error: ENTRY_UNUSABLE_ERROR } };
+  }
+
   /** The end of a request in one word of requestEndNotice. */
   #howEnded({ outcome: { status, json }, approved, rec }) {
     if (status === 200) return json.ok ? 'done' : json.timedOut ? 'timeout' : 'failed';
@@ -5142,16 +5165,18 @@ export class BrokerCore {
     return rec ? 'unknown' : 'not-run';
   }
 
-  /** A failed write only means that a restart cannot name the request: the owner hears it once. */
+  /** After a failed write a restart cannot name the request: the owner hears it once. @returns {boolean} is it on disk? */
   #saveOpen(change) {
     try {
       change();
       this.#openRequestsUnsaved = false;
+      return true;
     } catch (err) {
       logMetadataOnly('core', 'open-requests-save-failed', err);
-      if (this.#openRequestsUnsaved) return;
+      if (this.#openRequestsUnsaved) return false;
       this.#openRequestsUnsaved = true;
-      this.emitNotice({ type: 'open-requests-save-failed', text: 'Secrets: the list of open requests could not be saved. After a restart of the service nobody hears which requests were lost.' });
+      this.emitNotice({ type: 'open-requests-save-failed', text: 'Secrets: the list of open requests could not be saved. After a restart of the service nobody hears which requests were lost. Until it can, no approved request runs.' });
+      return false;
     }
   }
 
@@ -5161,18 +5186,20 @@ export class BrokerCore {
     if (ids.length > 0) this.#saveOpen(() => this.#openRequests.remove(ids));
   }
 
-  /** Once at the start: what the broker before this one left open, one line per chat. */
+  /** Once at the start: what the broker before this one left open. A chat hears of what was asked in it; the owner's private chat, of the rest. */
   reportLostRequests() {
     const chats = new Map();
     for (const r of this.#openRequests.list()) {
-      const k = JSON.stringify([r.profile, r.chatKey]);
+      const k = r.here ? JSON.stringify([r.profile, r.chatKey]) : '';
       chats.set(k, [...(chats.get(k) ?? []), { ...r, ref: requestRef(r.id) }]);
     }
-    for (const list of chats.values()) {
+    for (const [k, all] of chats) {
+      const post = k ? { key: all[0].chatKey, profile: all[0].profile } : null;
+      const list = post ? all.map(({ profile: _said, ...r }) => r) : all;
       this.emitNotice({
         type: 'requests-lost',
         ...lostRequestsNotice({ waiting: list.filter((r) => !r.started), running: list.filter((r) => r.started) }),
-        post: { key: list[0].chatKey, profile: list[0].profile },
+        ...(post ? { post } : {}),
         endOf: list.map((r) => r.id),
       });
     }
@@ -5418,7 +5445,10 @@ export class BrokerCore {
     }
     intent.state = 'running';
     // Before the start: after a crash it must never read as "did not run".
-    this.#saveOpen(() => this.#openRequests.start(intent.id));
+    if (!this.#saveOpen(() => this.#openRequests.start(intent.id))) {
+      fail(503, 'the state folder of the secrets service cannot be written, so nothing runs; tell the owner');
+      return;
+    }
     const started = await this.#startActionRun({
       profile: intent.profile,
       chatKey: intent.chatKey,

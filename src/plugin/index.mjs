@@ -24,13 +24,13 @@ import { createSyncAdapterFromPolicy, createVaultFromPolicy } from '../broker/st
 import { UnlockManager, initVaultWithUnattendedRecovery } from '../broker/storage/unlock.mjs';
 import { zeroBuffer } from '../broker/storage/vault.mjs';
 import { TunnelManager } from '../broker/web/tunnels.mjs';
-import { approvalChatProblem, assertLocalModeAllowed, checkSecretsConfig, findScopedSecretsConfigIssues, isUnknownLidChat, profileChatLines, profileChatProblem, swipeProblem } from './checks.mjs';
+import { approvalChatProblem, assertLocalModeAllowed, checkSecretsConfig, findScopedSecretsConfigIssues, isUnknownLidChat, profileChatLines, profileChatProblem, saysSenderKind, swipeProblem } from './checks.mjs';
 import { BrokerPollBackoff, DROP_LINK_WARNING, DropLinkRegistry, cleanErrorText } from './drop-guard.mjs';
 import { publicSuffixProblem } from '../broker/entry-select.mjs';
 import { autoUnlockFromKeychain } from './keychain-unlock.mjs';
 import { createKeychain } from '../shared/keychain.mjs';
 import { feedClaudeLoginCode, runGhLoginWithToken, verifyTmuxPaneExists } from './claude-login.mjs';
-import { effectiveOwners, isInstanceOwnerDm, ownerIdFromInbound, ownerIdInSharedChat } from './owner-gate.mjs';
+import { effectiveOwners, ownerIdFromInbound, ownerIdInDm, ownerIdInSharedChat } from './owner-gate.mjs';
 import { parsePolicyCommand, weakDefaultNote } from './policy-command.mjs';
 import { OpenRequestStore } from '../broker/open-requests.mjs';
 import { LoginPageStore } from '../broker/login-pages.mjs';
@@ -290,6 +290,7 @@ function registerImpl(api, testOverrides) {
   const swipes = new SwipeAnswers();
   // An older core cannot tell the plugin about a reply: the message then asks for the code.
   const canSwipe = features.includes('reply-handler') && typeof api.registerReplyHandler === 'function';
+  const canTell = saysSenderKind(api.angeliaVersion);
 
   const swipeLimits = { core: SWIPE_CORE_LIMIT_MS, answer: SWIPE_ANSWER_MS, ...testOverrides?.swipeLimits };
   // Why the core did not take the last swipe message, for the log and /secret status.
@@ -366,7 +367,7 @@ function registerImpl(api, testOverrides) {
    */
   async function askInSharedChat(item) {
     const { key, profile } = item.reply.chat;
-    const problem = profileChatProblem(api.cfg, { chat: key, profile, owners: effectiveOwners(api.cfg, pluginCfg.owners), canSwipe });
+    const problem = profileChatProblem(api.cfg, { chat: key, profile, owners: effectiveOwners(api.cfg, pluginCfg.owners), canSwipe, canTell });
     if (problem) return problem;
     const lang = langForChatKey(api.cfg, key);
     const text = sharedChatText(item, { lang });
@@ -392,6 +393,12 @@ function registerImpl(api, testOverrides) {
       movedRequests.set(item.approvalId, why);
       if (movedRequests.size > 256) movedRequests.delete(movedRequests.keys().next().value);
       api.log?.(`an approval request of profile ${item.reply.chat.profile} goes to the private chat: ${MOVED_WHY.en[why]}`);
+      // The broker then names it in no other chat, and it does not count there.
+      try {
+        await (await ensureClient()).request('POST', '/daemon/notices', { movedIds: [item.approvalId] });
+      } catch (err) {
+        logMetadataOnly('plugin', 'moved-request-not-told', err);
+      }
     }
     return { ...item, reply: { ...item.reply, moved: { profile: item.reply.chat.profile, why } } };
   }
@@ -400,7 +407,7 @@ function registerImpl(api, testOverrides) {
   async function ownChatProblems() {
     const res = await (await ensureClient()).request('GET', '/config-summary');
     if (res.status !== 200) return [];
-    return profileChatLines(api.cfg, res.json?.profiles, { owners: effectiveOwners(api.cfg, pluginCfg.owners), canSwipe });
+    return profileChatLines(api.cfg, res.json?.profiles, { owners: effectiveOwners(api.cfg, pluginCfg.owners), canSwipe, canTell });
   }
 
   async function logOwnChatProblems() {
@@ -741,7 +748,9 @@ function registerImpl(api, testOverrides) {
         // At a start the platform may not be connected yet. A line for an agent's chat is tried again.
         for (let n = 0; ; n++) {
           if (await sendNoticeToOwner(notice)) return true;
-          if (!notice.post || n >= 20 || pollStopped) return false;
+          // Given up: it is over, and must not come back after a restart as news.
+          if (n >= 20) return Boolean(notice.endOf);
+          if (!notice.endOf || pollStopped) return false;
           await new Promise((resolve) => { setTimeout(resolve, 15_000).unref?.(); });
         }
       },
@@ -1153,7 +1162,7 @@ function registerImpl(api, testOverrides) {
         try {
           const ownerId = ctx.isOwner !== true ? null
             : shared ? ownerIdInSharedChat(ctx, api.cfg, pluginCfg.owners)
-              : isInstanceOwnerDm(ctx, api.cfg, pluginCfg.owners) ? ownerIdFromInbound(ctx.inbound) : null;
+              : ownerIdInDm(ctx, api.cfg, pluginCfg.owners);
           const work = swipes.answer(ctx, {
             isOwner: ownerId !== null,
             decide: async (body) => {
@@ -1195,6 +1204,7 @@ function registerImpl(api, testOverrides) {
     const issues = await checkSecretsConfig(cfg, stateDir, api.config ?? pluginCfg, {
       workspaceDir: api.workspaceDir,
       canSwipe,
+      canTell,
       onWarning: (warning) => api.log?.(`[secrets check-config warning] ${warning}`),
     });
     const noSwipe = swipesOff(cfg);
@@ -1220,7 +1230,8 @@ function registerImpl(api, testOverrides) {
       let ctx = inCtx;
       const cfg = api.cfg;
       const effectiveCfg = ctx.config ?? pluginCfg;
-      if (!isInstanceOwnerDm(ctx, cfg, effectiveCfg.owners)) {
+      const ownerId = ownerIdInDm(ctx, cfg, effectiveCfg.owners);
+      if (ownerId === null) {
         if (ctx.inbound?.isGroup === false) secretCommand = 'refused';
         await ctx.reply('Permission denied: /secret is restricted to instance owners in private DM chats.');
         return;
@@ -1237,7 +1248,6 @@ function registerImpl(api, testOverrides) {
       }
 
       const sub = (tokens[0] ?? 'status').toLowerCase();
-      const ownerId = ownerIdFromInbound(ctx.inbound);
 
       if (offBefore && !offTold) {
         const line = offNow
