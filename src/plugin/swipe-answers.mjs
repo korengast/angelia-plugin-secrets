@@ -44,6 +44,70 @@ const LINES = {
   },
 };
 
+// Other words in a profile's own approval chat: others read it, and there is no code in its messages.
+const CHAT_LINES = {
+  en: {
+    ...LINES.en,
+    late: 'Too late: this request has ended. This answer changed nothing.',
+    notOwner: 'Nothing was approved. Only an owner of the vault can answer.',
+    unknown: 'I do not know yet if your answer counted. Swipe and answer again. A request counts only once.',
+  },
+  he: {
+    ...LINES.he,
+    late: 'מאוחר מדי: הבקשה הסתיימה. התשובה הזו לא שינתה כלום.',
+    notOwner: 'שום דבר לא אושר. רק בעלים של הכספת יכול לענות.',
+    unknown: 'עוד לא ידוע אם התשובה נקלטה. החלק וענה שוב. כל בקשה נספרת פעם אחת בלבד.',
+  },
+};
+
+/** Why a request came to the private chat and not to the profile's own approval chat. */
+export const MOVED_WHY = Object.freeze({
+  en: {
+    'no-swipe': 'this version of Angelia cannot give a reply to a plugin (it needs one newer than 0.4.48)',
+    'no-route': 'no route in the routing table takes that chat',
+    'other-profile': 'that chat belongs to another profile in the routing table',
+    off: 'the secrets plugin is turned off there',
+    'no-owner': 'no owner of the vault is an owner of that chat in the routing table',
+    refused: 'Angelia refused to send it there',
+    failed: 'the message there may not have gone out',
+    text: 'its text looks like it has a code or a 2FA link',
+    restart: 'Angelia restarted, and the message there cannot be answered any more',
+  },
+  he: {
+    'no-swipe': 'הגרסה הזו של Angelia לא מעבירה תשובות לתוסף (דרושה גרסה חדשה מ-0.4.48)',
+    'no-route': 'אין בטבלת הניתוב מסלול לצ\'אט הזה',
+    'other-profile': 'בטבלת הניתוב הצ\'אט הזה שייך לפרופיל אחר',
+    off: 'תוסף הסודות כבוי שם',
+    'no-owner': 'אף בעלים של הכספת לא רשום כבעלים של הצ\'אט הזה בטבלת הניתוב',
+    refused: 'Angelia סירבה לשלוח לשם',
+    failed: 'ייתכן שההודעה לא יצאה לשם',
+    text: 'נראה שיש בטקסט קוד או קישור 2FA',
+    restart: 'Angelia הופעלה מחדש, ואי אפשר יותר לענות על ההודעה ששם',
+  },
+});
+
+const movedLine = ({ profile, why }, lang) => (lang === 'he'
+  ? `\u200fהבקשה הגיעה לכאן ולא לצ'אט של \u2068${profile}\u2069: ${MOVED_WHY.he[why]}.`
+  : `Asked here and not in the chat of \u2068${profile}\u2069: ${MOVED_WHY.en[why]}.`);
+
+/** An approval code or a 2FA link, in any form that our messages have. Nothing with one goes to a chat that others read. */
+export function holdsApprovalSecret(text) {
+  return /[A-Z2-7]{4}(?:-[A-Z2-7]{4}){3}/i.test(text) || /\/2fa\/|2fa-token:/i.test(text);
+}
+
+/** The message for a profile's own approval chat: no code, no link. Null when it cannot be made. */
+export function sharedChatText(notice, { lang, now = Date.now() }) {
+  const t = notice.reply?.texts?.[lang] ?? notice.reply?.texts?.en;
+  if (typeof t?.body !== 'string' || typeof t.chat !== 'string' || !notice.reply.code) return null;
+  const text = `${t.body}\n${withTimeLeft(t, t.chat, notice, lang, now)}`;
+  return holdsApprovalSecret(text) || text.includes(notice.reply.code) ? null : text;
+}
+
+function withTimeLeft(t, end, notice, lang, now) {
+  const left = Number(notice.reply.expiresAt) - now;
+  return t.time && left > 0 ? end.replace(`(${t.time})`, () => `(${timeLeft(left, lang)})`) : end;
+}
+
 /** A chat with one person, as far as its key says. The answer itself is checked again when it comes. */
 export function isPrivateChatKey(key) {
   if (key.startsWith('whatsapp:')) return !key.includes('@g.us');
@@ -55,8 +119,8 @@ export function noticeText(notice, { lang, swipe, now = Date.now() }) {
   const t = notice.reply?.texts?.[lang] ?? notice.reply?.texts?.en;
   if (typeof t?.body !== 'string') return notice.text;
   const end = (swipe && t.swipe) || t.code || '';
-  const left = Number(notice.reply.expiresAt) - now;
-  return [t.body, t.time && left > 0 ? end.replace(`(${t.time})`, () => `(${timeLeft(left, lang)})`) : end].filter(Boolean).join('\n');
+  const moved = notice.reply.moved ? movedLine(notice.reply.moved, lang) : '';
+  return [t.body, withTimeLeft(t, end, notice, lang, now), moved].filter(Boolean).join('\n');
 }
 
 /** Codes and 2FA links of approval messages, as a quote brings them into an agent's turn. */
@@ -83,11 +147,17 @@ export class SwipeAnswers {
     this.#now = now;
   }
 
+  /** For a message of ours: its language, and `shared` when it is in a profile's own approval chat. Else null. */
+  about(id) {
+    const req = this.#byMessage.get(String(id));
+    return req ? { lang: req.lang, shared: req.shared } : null;
+  }
+
   /** `ids`: one message of the approval chat; the core matched the reply to one of them in that chat. */
-  track(ids, reply, lang) {
+  track(ids, reply, lang, { shared = false } = {}) {
     if (!Array.isArray(ids) || ids.length === 0) return;
     const req = {
-      lang, code: reply.code ?? null, twoFactor: !reply.code, choices: Number(reply.choices) || 0,
+      lang, shared, code: reply.code ?? null, twoFactor: !reply.code, choices: Number(reply.choices) || 0,
       expiresAt: Number(reply.expiresAt) || 0, subject: reply.texts[lang]?.subject ?? '', sentAt: this.#now(),
       // open -> busy (an answer is on its way) -> used, or back to open. `unsure`: an answer went out and its result is not known.
       state: 'open', unsure: false, messages: new Set(),
@@ -108,7 +178,8 @@ export class SwipeAnswers {
   async answer(ctx, { isOwner, decide }) {
     const req = this.#byMessage.get(String(ctx.messageId));
     if (!req) return null;
-    const t = LINES[req.lang] ?? LINES.en;
+    const lines = req.shared ? CHAT_LINES : LINES;
+    const t = lines[req.lang] ?? lines.en;
     if (!isOwner) return t.notOwner;
     // The platform delivered an answer again that was taken already.
     const id = ctx.inbound?.id;

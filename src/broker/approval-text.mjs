@@ -1,8 +1,9 @@
 // The approval message, in English and Hebrew. The broker makes both, because it can run apart from the
 // daemon; the plugin picks the language of the approval chat. Text only: nothing here decides anything.
 //
-// Each language gives { body, swipe, code, subject, time }: the message is the body plus one of the two endings.
-// `swipe` is for a chat where a reply to this very message can answer; `code` works everywhere. `time` is the
+// Each language gives { body, swipe, chat, code, subject, time }: the message is the body plus one of the endings.
+// `swipe` is for a chat where a reply to this very message can answer; `code` works everywhere; `chat` is for a
+// chat that others read, so it has the swipe line only and never a code or a link. `time` is the
 // length in the endings: the plugin puts the time that is left in its place when it sends the message.
 
 import { knownMoneySite } from './entry-select.mjs';
@@ -185,7 +186,7 @@ function render(lang, r) {
   const time = span(r.ttlMs, he);
   const approve = `/secret approve ${r.code}${r.choices ? ` <1-${r.choices}>` : ''}`;
   const twoFactor = r.required.includes('ask-2fa');
-  const end = { swipe: null, code: '' };
+  const end = { swipe: null, chat: null, code: '' };
   if (twoFactor) {
     const more = [];
     if (r.code) more.push(t.codeFirst(approve));
@@ -194,7 +195,8 @@ function render(lang, r) {
     end.code = more.join('\n');
   } else if (r.code) {
     end.code = t.byCode(approve, `/secret deny ${r.code}`, time);
-    end.swipe = `${r.choices ? t.swipePick(time) : t.swipe(time)}\n${t.backup(approve)}`;
+    end.chat = r.choices ? t.swipePick(time) : t.swipe(time);
+    end.swipe = `${end.chat}\n${t.backup(approve)}`;
   }
   if (r.required.includes('owner-turn') && !r.satisfied.includes('owner-turn')) lines.push(t.ownerTurn);
   // Below every line of ours, so the text of an agent cannot stand in for one of them.

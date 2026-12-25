@@ -1490,9 +1490,10 @@ export class ApprovalEngine {
   /**
    * The message for the owner. `text` is complete (English, answered with the code). `reply` is for the
    * daemon only: the code, and both languages with both endings, so the plugin can offer a swipe answer.
+   * `chat`: { key, profile }, the profile's own approval chat; `moved`: { profile, why }, why it is not asked there.
    * @param {any} approvalId @param {Record<string, any>} [opts1]
    */
-  noticeFor(approvalId, { base2faUrl } = {}) {
+  noticeFor(approvalId, { base2faUrl, chat = null, moved = null } = {}) {
     const entry = this.#pending.get(approvalId);
     if (!entry) throw new Error(`unknown approval id: ${approvalId}`);
     const texts = this.#textsOf(entry, entry.verifyToken
@@ -1506,6 +1507,8 @@ export class ApprovalEngine {
         choices: entry.choices,
         expiresAt: entry.expiresAt,
         texts,
+        ...(chat ? { chat } : {}),
+        ...(moved ? { moved } : {}),
       },
     };
   }

@@ -218,6 +218,7 @@ const ACTION_KEYS = new Set([
   'entry_arg',
   'host_arg',
   'tab_arg',
+  'approval_ttl_seconds',
 ]);
 const BUILTIN_ACTION_KEYS = new Set(['builtin', 'approval']);
 const APPROVAL_LEVEL_KEYS = new Set(['default', 'money', 'money_tags', 'actions', 'entries', 'groups']);
@@ -228,6 +229,7 @@ const PROFILE_KEYS = new Set([
   'allow_request',
   'accept_edits_sandboxed',
   'chats',
+  'approval_chat',
 ]);
 const APPROVAL_MODES = new Set(['auto', 'ask', 'owner-turn', 'ask-2fa']);
 
@@ -247,10 +249,13 @@ function assertAllowedKeys(obj, allowed, label) {
   }
 }
 
+const ttlNotForLogin = (label) => `${label}.approval_ttl_seconds is not for a login or another action on any vault entry: its approval ends after 5 minutes`;
+
 const isBuiltinAction = (raw) => Boolean(raw) && typeof raw === 'object' && Object.hasOwn(raw, 'builtin');
 
 /** `builtin: login-browser` (Linux website login): no script; everything but the approval is fixed in the broker. */
 function parseBuiltinAction(raw, label, vault) {
+  if (Object.hasOwn(raw, 'approval_ttl_seconds')) throw new Error(ttlNotForLogin(label));
   assertAllowedKeys(raw, BUILTIN_ACTION_KEYS, label);
   if (raw.builtin !== LOGIN_BUILTIN) throw new Error(`${label}.builtin must be "${LOGIN_BUILTIN}"`);
   if (vault.backend !== 'kdbx') throw new Error(`${label} needs the kdbx vault backend`);
@@ -904,6 +909,12 @@ export function parseAndValidatePolicy(rawText, opts = {}) {
       const maxOutputBytes = rawAction.max_output_bytes === undefined
         ? 65536
         : assertIntRange(rawAction.max_output_bytes, 1024, 1048576, `policy.actions.${actionName}.max_output_bytes`);
+      // How long the owner has to answer. Without it: 5 minutes (CHALLENGE_TTL_MS).
+      let approvalTtl = null;
+      if (Object.hasOwn(rawAction, 'approval_ttl_seconds')) {
+        if (entryArg !== null) throw new Error(ttlNotForLogin(`policy.actions.${actionName}`));
+        approvalTtl = assertIntRange(rawAction.approval_ttl_seconds, 60, 900, `policy.actions.${actionName}.approval_ttl_seconds`);
+      }
 
       Object.defineProperty(actions, actionName, {
         value: {
@@ -918,6 +929,7 @@ export function parseAndValidatePolicy(rawText, opts = {}) {
           entry_arg: entryArg,
           host_arg: hostArg,
           tab_arg: tabArg,
+          ...(approvalTtl !== null ? { approval_ttl_seconds: approvalTtl } : {}),
         },
         enumerable: true,
         writable: false,
@@ -1035,6 +1047,15 @@ export function parseAndValidatePolicy(rawText, opts = {}) {
           claimedChats.set(c, profileName);
           return c;
         }, `policy.profiles.${profileName}.chats`);
+      // Where its requests are asked, in place of the owner's private chat. Here and not in the routing table: only
+      // who may write the policy can move approvals, never an agent and no command of the chat.
+      const approvalChat = rawProf.approval_chat;
+      if (Object.hasOwn(rawProf, 'approval_chat')) {
+        const label = `policy.profiles.${profileName}.approval_chat`;
+        if (!chats.includes(approvalChat)) throw new Error(`${label} must be one of its own chats (policy.profiles.${profileName}.chats)`);
+        if (/@(?:broadcast|newsletter)$/.test(approvalChat)) throw new Error(`${label} cannot be a broadcast or a channel`);
+        if (transport.notice_script) throw new Error(`${label} does not work with transport.notice_script (only Angelia can take the answer)`);
+      }
       Object.defineProperty(profiles, profileName, {
         value: {
           allow_secrets: allowSecrets,
@@ -1042,6 +1063,7 @@ export function parseAndValidatePolicy(rawText, opts = {}) {
           allow_request: allowRequest,
           accept_edits_sandboxed: acceptEditsSandboxed,
           chats,
+          ...(approvalChat ? { approval_chat: approvalChat } : {}),
         },
         enumerable: true,
         writable: false,

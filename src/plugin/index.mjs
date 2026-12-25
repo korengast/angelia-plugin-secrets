@@ -24,18 +24,18 @@ import { createSyncAdapterFromPolicy, createVaultFromPolicy } from '../broker/st
 import { UnlockManager, initVaultWithUnattendedRecovery } from '../broker/storage/unlock.mjs';
 import { zeroBuffer } from '../broker/storage/vault.mjs';
 import { TunnelManager } from '../broker/web/tunnels.mjs';
-import { approvalChatProblem, assertLocalModeAllowed, checkSecretsConfig, findScopedSecretsConfigIssues, isUnknownLidChat, swipeProblem } from './checks.mjs';
+import { approvalChatProblem, assertLocalModeAllowed, checkSecretsConfig, findScopedSecretsConfigIssues, isUnknownLidChat, profileChatLines, profileChatProblem, swipeProblem } from './checks.mjs';
 import { BrokerPollBackoff, DROP_LINK_WARNING, DropLinkRegistry, cleanErrorText } from './drop-guard.mjs';
 import { publicSuffixProblem } from '../broker/entry-select.mjs';
 import { autoUnlockFromKeychain } from './keychain-unlock.mjs';
 import { createKeychain } from '../shared/keychain.mjs';
 import { feedClaudeLoginCode, runGhLoginWithToken, verifyTmuxPaneExists } from './claude-login.mjs';
-import { effectiveOwners, isInstanceOwnerDm, ownerIdFromInbound } from './owner-gate.mjs';
+import { effectiveOwners, isInstanceOwnerDm, ownerIdFromInbound, ownerIdInSharedChat } from './owner-gate.mjs';
 import { parsePolicyCommand, weakDefaultNote } from './policy-command.mjs';
 import { LoginPageStore } from '../broker/login-pages.mjs';
 import { answerOriginRequest, runOriginRelayLoop } from './origin-relay.mjs';
 import { BrokerSocketClient, InProcessBrokerClient } from './socket-client.mjs';
-import { SwipeAnswers, isPrivateChatKey, maskApprovalCodes, noticeText, slowLine } from './swipe-answers.mjs';
+import { MOVED_WHY, SwipeAnswers, holdsApprovalSecret, isPrivateChatKey, maskApprovalCodes, noticeText, sharedChatText, slowLine } from './swipe-answers.mjs';
 
 export const apiVersion = 1;
 export const name = 'secrets';
@@ -303,6 +303,10 @@ function registerImpl(api, testOverrides) {
   let offTold = false;
   /** Requests whose message was not sent, so that the caller hears it: nobody can approve them. */
   const unsentRequests = new Set();
+  /** Requests that could not be asked in their profile's own chat, with the reason: that chat is not tried again. */
+  const movedRequests = new Map();
+  /** The broker knows that this daemon started, so it asks again what only a message from before could answer. */
+  let startTold = false;
 
   /** Why nothing is sent to the approval chat, or null. */
   function noticesOff(cfg) {
@@ -324,9 +328,10 @@ function registerImpl(api, testOverrides) {
   function unsentAnswer(res) {
     if (!/^approval_(?:required|pending)$/.test(res.json?.status) || !unsentRequests.has(res.json.approvalId)) return null;
     const why = noticesOff(api.cfg);
+    const moved = movedRequests.get(res.json.approvalId);
     return { status: 409, json: { ok: false, error: `the owner was not asked, so nobody can approve this: ${why
       ? `${why}. The owner must correct approval_chat or owners of the secrets plugin (if it is the owner's own direct chat, one /secret status from there is enough until the next restart)`
-      : 'the message could not be sent. Try again in 5 minutes'}` } };
+      : 'the message could not be sent. Try again in 5 minutes'}${moved ? `. The chat of the profile was no way either: ${MOVED_WHY.en[moved]}` : ''}` } };
   }
 
   /** Why approval messages ask for the code and not for a swipe, in one line; null when they can be swiped. */
@@ -355,6 +360,57 @@ function registerImpl(api, testOverrides) {
   }
 
   /**
+   * Asks in the profile's own chat, which others can read. The one place that sends an approval there.
+   * @returns {Promise<string | null>} null: it is there; else why not (a key of MOVED_WHY)
+   */
+  async function askInSharedChat(item) {
+    const { key, profile } = item.reply.chat;
+    const problem = profileChatProblem(api.cfg, { chat: key, profile, owners: effectiveOwners(api.cfg, pluginCfg.owners), canSwipe });
+    if (problem) return problem;
+    const lang = langForChatKey(api.cfg, key);
+    const text = sharedChatText(item, { lang });
+    if (text === null) return 'text';
+    try {
+      const sent = await runtimeRef.send(key, text, { source: null, trackReplies: true });
+      if (!Array.isArray(sent?.ids) || sent.ids.length === 0) return 'failed';
+      swipes.track(sent.ids, item.reply, lang, { shared: true });
+      return null;
+    } catch (err) {
+      const raw = err?.message || String(err);
+      api.log?.(`an approval request was not sent to ${key}: ${cleanErrorText(raw)}`);
+      return /^trackReplies: [^]*nothing was sent$/.test(raw) ? 'refused' : 'failed';
+    }
+  }
+
+  /** The request for the private chat with the reason, or null when it was asked in the profile's own chat. */
+  async function askInOwnChat(item) {
+    let why = movedRequests.get(item.approvalId);
+    if (!why) {
+      why = await askInSharedChat(item);
+      if (why === null) return null;
+      movedRequests.set(item.approvalId, why);
+      if (movedRequests.size > 256) movedRequests.delete(movedRequests.keys().next().value);
+      api.log?.(`an approval request of profile ${item.reply.chat.profile} goes to the private chat: ${MOVED_WHY.en[why]}`);
+    }
+    return { ...item, reply: { ...item.reply, moved: { profile: item.reply.chat.profile, why } } };
+  }
+
+  /** Why the own approval chats of profiles cannot be used, one line each. */
+  async function ownChatProblems() {
+    const res = await (await ensureClient()).request('GET', '/config-summary');
+    if (res.status !== 200) return [];
+    return profileChatLines(api.cfg, res.json?.profiles, { owners: effectiveOwners(api.cfg, pluginCfg.owners), canSwipe });
+  }
+
+  async function logOwnChatProblems() {
+    try {
+      for (const line of await ownChatProblems()) api.log?.(`secrets: ${line}`);
+    } catch (err) {
+      logMetadataOnly('plugin', 'approval-chat-check-failed', err);
+    }
+  }
+
+  /**
    * `notice`: a text, or a broker notice; its `reply` part (an approval request) is for this daemon only.
    * @returns {Promise<boolean>} false: it stays at the broker for another try
    */
@@ -377,6 +433,11 @@ function registerImpl(api, testOverrides) {
     if (!runtimeRef) {
       api.log?.('dropped secrets notice: runtime sender is unavailable (refusing LLM notifyOwner fallback)');
       return false;
+    }
+    if (item.reply?.chat) {
+      const moved = await askInOwnChat(item);
+      if (moved === null) return true;
+      item = moved;
     }
     const targetChat = approvalChatOf(api.cfg);
     const problem = noticesOff(api.cfg);
@@ -443,13 +504,17 @@ function registerImpl(api, testOverrides) {
     noticePollInFlight = true;
     try {
       const c = await ensureClient();
-      const res = await c.request('POST', '/daemon/notices', { drain: false });
+      const res = await c.request('POST', '/daemon/notices', { drain: false, ...(startTold ? {} : { started: true }) });
       if (res.status === 403) {
         if (!noticeRelayWarned) {
           noticeRelayWarned = true;
           api.log?.(`secrets broker notice relay unavailable: ${res.json?.error || 'forbidden'}`);
         }
         return;
+      }
+      if (res.status === 200 && !startTold) {
+        startTold = true;
+        void logOwnChatProblems();
       }
       if (res.status !== 200 || !Array.isArray(res.json?.notices) || res.json.notices.length === 0) return;
       const ackIds = [];
@@ -699,6 +764,7 @@ function registerImpl(api, testOverrides) {
     if (mode === 'local' && pluginCfg.policy_path) {
       try {
         await ensureClient();
+        void logOwnChatProblems();
         await runLocalSyncedInit();
         await Promise.race([startAutoUnlock(), sleepAbortable(AUTO_UNLOCK_START_WAIT_MS)]);
       } catch (err) {
@@ -892,6 +958,7 @@ function registerImpl(api, testOverrides) {
     if (localUnlock) localUnlock.lock();
     autoUnlockPromise = null;
     runtimeRef = null;
+    startTold = false;
     statusSnapshot = {
       mode,
       reachable: false,
@@ -1036,21 +1103,33 @@ function registerImpl(api, testOverrides) {
         const start = performance.now();
         // After its limit the core has told the chat "not confirmed" and drops ctx.reply.
         const coreWaits = () => performance.now() - start < swipeLimits.core;
+        // In a profile's own chat others read the lines, and the answer comes among other people.
+        const about = swipes.about(ctx.messageId);
+        const shared = about?.shared === true;
+        const mayShow = (line) => !shared || !holdsApprovalSecret(line);
         const say = async (line) => {
           if (!line) return;
           try {
-            if (coreWaits()) return void await ctx.reply(line);
+            if (coreWaits() && mayShow(line)) return void await ctx.reply(line);
           } catch (err) {
             api.log?.(`swipe answer line failed: ${cleanErrorText(err?.message || String(err))}`);
           }
           await sendNoticeToOwner(line);
         };
+        /** A line after the answer of this handler: ctx.reply does not work any more. */
+        const sayLater = async (line) => {
+          if (!shared || !runtimeRef || !mayShow(line)) return void await sendNoticeToOwner(line);
+          await runtimeRef.send(ctx.key, line, { source: null }).catch(() => sendNoticeToOwner(line));
+        };
         try {
+          const ownerId = ctx.isOwner !== true ? null
+            : shared ? ownerIdInSharedChat(ctx, api.cfg, pluginCfg.owners)
+              : isInstanceOwnerDm(ctx, api.cfg, pluginCfg.owners) ? ownerIdFromInbound(ctx.inbound) : null;
           const work = swipes.answer(ctx, {
-            isOwner: ctx.isOwner === true && isInstanceOwnerDm(ctx, api.cfg, pluginCfg.owners),
+            isOwner: ownerId !== null,
             decide: async (body) => {
               const c = await ensureClient();
-              return c.request('POST', '/owner/approve', { ownerId: ownerIdFromInbound(ctx.inbound), ...body }, { timeoutMs: 15_000 });
+              return c.request('POST', '/owner/approve', { ownerId, ...body }, { timeoutMs: 15_000 });
             },
           });
           const slow = Symbol('slow');
@@ -1059,8 +1138,8 @@ function registerImpl(api, testOverrides) {
           timer.abort();
           if (line === null) return false;
           if (line === slow) {
-            if (coreWaits()) await say(slowLine(langForChatKey(api.cfg, approvalChatOf(api.cfg))));
-            void work.then((late) => late && sendNoticeToOwner(late)).catch((err) => logMetadataOnly('plugin', 'late-swipe-line-failed', err));
+            if (coreWaits()) await say(slowLine(about.lang));
+            void work.then((late) => late && sayLater(late)).catch((err) => logMetadataOnly('plugin', 'late-swipe-line-failed', err));
           } else {
             await say(line);
           }
@@ -1086,6 +1165,7 @@ function registerImpl(api, testOverrides) {
   api.registerConfigChecker?.(async (cfg, stateDir) => {
     const issues = await checkSecretsConfig(cfg, stateDir, api.config ?? pluginCfg, {
       workspaceDir: api.workspaceDir,
+      canSwipe,
       onWarning: (warning) => api.log?.(`[secrets check-config warning] ${warning}`),
     });
     const noSwipe = swipesOff(cfg);
@@ -1188,6 +1268,7 @@ function registerImpl(api, testOverrides) {
           lines.push(...formatMissingSecretsLines(ownerRes));
           const noSwipe = swipesOff(api.cfg);
           if (noSwipe) lines.push(`Note: ${noSwipe}.`);
+          lines.push(...(await ownChatProblems()).map((l) => `Note: ${l}.`));
           const off = noticesOff(api.cfg);
           if (off) lines.push(`Warning: approval messages are not sent: ${noticesOffHelp(off, ctx)}`);
           await ctx.reply(lines.join('\n'));

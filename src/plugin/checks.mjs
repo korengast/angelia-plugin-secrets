@@ -7,6 +7,7 @@ import { isListedOwnerId, loadPolicy } from '../broker/policy.mjs';
 import { pageCheckState } from '../broker/login-script.mjs';
 import { isInsidePath } from '../broker/security/fs-safe.mjs';
 import { BrokerSocketClient } from './socket-client.mjs';
+import { MOVED_WHY } from './swipe-answers.mjs';
 
 function expandHomePath(p, home = homedir()) {
   if (typeof p !== 'string') return '';
@@ -96,6 +97,7 @@ function summaryFromPolicy(policy) {
       usesOwnerTurnAction: (p.allow_actions ?? []).some((actName) =>
         policy.actions?.[actName]?.approval?.includes('owner-turn'),
       ),
+      ...(p.approval_chat ? { approvalChat: p.approval_chat } : {}),
     };
   }
   const hasDaemonSystemdUnit = Boolean(policy.transport?.daemon_systemd_unit);
@@ -304,7 +306,7 @@ function isOwnersChat(owners, chat) {
 export function swipeProblem(cfg, approvalChat, canSwipe) {
   if (!canSwipe) return 'this version of Angelia cannot give a reply to a plugin (it needs one newer than 0.4.48)';
   if (typeof approvalChat !== 'string') return null; // checkSecretsConfig says it
-  if (approvalChat.includes('@g.us') || approvalChat.startsWith('telegram:-')) return 'the approval chat is a group';
+  if (isGroupKey(approvalChat)) return 'the approval chat is a group';
   const routes = Array.isArray(cfg?.routes) ? cfg.routes : [];
   const bare = (x) => x.replace(/@s\.whatsapp\.net$/, '');
   const key = (r) => bare(`${r.platform}:${r.chat}`);
@@ -315,11 +317,48 @@ export function swipeProblem(cfg, approvalChat, canSwipe) {
     const other = approvalChat.startsWith('whatsapp:') && routes.some((r) => r.platform === 'whatsapp' && !key(r).endsWith('@g.us') && isLid(key(r)) !== isLid(approvalChat));
     return other ? null : 'no route in the routing table takes the approval chat';
   }
-  const own = route.plugins?.secrets ?? cfg?.profiles?.[route.profile]?.plugins?.secrets;
-  if (own === false) return `the secrets plugin is turned off for the approval chat (profile "${route.profile}")`;
-  const top = cfg?.plugins?.secrets;
-  if (own === undefined && !(top === true || (isPlainObject(top) && top.enabled !== false))) return 'the secrets plugin is not on for the approval chat; turn it on at the top of the routing table';
+  const on = pluginOn(cfg, route);
+  if (on === false) return `the secrets plugin is turned off for the approval chat (profile "${route.profile}")`;
+  if (on === null) return 'the secrets plugin is not on for the approval chat; turn it on at the top of the routing table';
   return null;
+}
+
+const isGroupKey = (chat) => chat.includes('@g.us') || chat.startsWith('telegram:-');
+
+/** Is this plugin on for a route? false: turned off there; null: not on at the top. */
+function pluginOn(cfg, route) {
+  const own = route.plugins?.secrets ?? cfg?.profiles?.[route.profile]?.plugins?.secrets;
+  if (own === false) return false;
+  const top = cfg?.plugins?.secrets;
+  return own !== undefined || top === true || (isPlainObject(top) && top.enabled !== false) ? true : null;
+}
+
+/**
+ * Why the requests of a profile cannot be asked in its own approval chat (policy.profiles.<name>.approval_chat), as a
+ * key of MOVED_WHY (swipe-answers.mjs), or null. The core and the sender of each answer are checked again later.
+ */
+export function profileChatProblem(cfg, { chat, profile, owners, canSwipe }) {
+  if (!canSwipe) return 'no-swipe';
+  const bare = (x) => String(x).replace(/@(?:s\.whatsapp\.net|lid)$/, '');
+  const routes = Array.isArray(cfg?.routes) ? cfg.routes : [];
+  const at = (key) => routes.find((r) => (r.thread ? `${r.platform}:${r.chat}:${r.thread}` : `${r.platform}:${r.chat}`) === key);
+  const topic = /^telegram:[^:]+(?=:[^:]+$)/.exec(chat)?.[0];
+  const route = at(chat) ?? (topic ? at(topic) : undefined);
+  if (!route) return 'no-route';
+  if (route.profile !== profile) return 'other-profile';
+  if (pluginOn(cfg, route) !== true) return 'off';
+  // In a group the core gives the plugin only the replies of the owners of the route.
+  const mine = new Set((owners ?? []).map(bare));
+  return isGroupKey(chat) && !(route.owners ?? []).some((o) => mine.has(`${route.platform}:${bare(o)}`)) ? 'no-owner' : null;
+}
+
+/** One line for each profile whose approval chat cannot be used. `profiles`: of the broker's /config-summary. */
+export function profileChatLines(cfg, profiles, { owners, canSwipe }) {
+  return Object.entries(profiles ?? {}).flatMap(([profile, p]) => {
+    if (typeof p?.approvalChat !== 'string') return [];
+    const why = profileChatProblem(cfg, { chat: p.approvalChat, profile, owners, canSwipe });
+    return why ? [`approvals of profile "${profile}" go to the private chat and not to ${p.approvalChat}: ${MOVED_WHY.en[why]}`] : [];
+  });
 }
 
 export async function checkSecretsConfig(cfg, stateDir, pluginConfig = {}, opts = {}) {
@@ -490,6 +529,8 @@ export async function checkSecretsConfig(cfg, stateDir, pluginConfig = {}, opts 
     const end = isUnknownLidChat(approvalChat, owners) ? '. If it is not the owner\'s own direct chat, correct it: approval messages go there' : ', so approval messages are not sent';
     if (problem) issues.push(`secrets plugin: approval_chat "${approvalChat}" ${problem}${end}`);
   }
+
+  issues.push(...profileChatLines(cfg, brokerSummary?.profiles, { owners, canSwipe: opts.canSwipe !== false }).map((l) => `secrets plugin: ${l}`));
 
   const originGroup = cfg?.turn_origin?.socket?.group;
   const brokerGroup = pluginConfig.broker_group ?? 'angelia-secrets';

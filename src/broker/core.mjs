@@ -40,7 +40,7 @@ import {
   parseEntryRef,
   parseAndValidatePolicy,
 } from './policy.mjs';
-import { AUTO_ENTRY, entryUrlHost, portThatBlocks, gatesForLevel, hostFit, isExactFit, isTopLevelDomain, isValidHostArg, levelForLogin, parseApprovalLevel, resolveApprovalLevel, stricterLevel } from './entry-select.mjs';
+import { AUTO_ENTRY, entryUrlHost, portThatBlocks, gatesForLevel, hasMoneyTag, hostFit, isExactFit, isMoneyHost, isMoneyLogin, isTopLevelDomain, isValidHostArg, levelForLogin, parseApprovalLevel, resolveApprovalLevel, stricterLevel } from './entry-select.mjs';
 import { pageCheckState } from './login-script.mjs';
 import { LoginPageStore, argsAuditText, pageAuditText, pageForMessage, parseLoginPage } from './login-pages.mjs';
 import { codeIsLate, runWebLogin, parseLoginAddress } from './web-login.mjs';
@@ -1357,6 +1357,7 @@ export class BrokerCore {
         acceptEditsSandboxed: Boolean(p.accept_edits_sandboxed),
         chatsCount: Array.isArray(p.chats) ? p.chats.length : 0,
         usesOwnerTurnAction,
+        ...(p.approval_chat ? { approvalChat: p.approval_chat } : {}),
       };
     }
     const vaultBackend = this.#policy.vault?.backend ?? null;
@@ -1565,6 +1566,7 @@ export class BrokerCore {
         const acked = before - this.#daemonNotices.length;
         return { status: 200, json: { ok: true, acked, remaining: this.#daemonNotices.length } };
       }
+      if (body?.started === true) this.#askAgainInPrivate();
       const drain = body?.drain !== false;
       const notices = [...this.#daemonNotices];
       if (drain) this.#daemonNotices = [];
@@ -4008,10 +4010,16 @@ export class BrokerCore {
           this.#recordThrottledAudit('action-run:code_later', { op: 'action-run', caller: 'agent', profile, target: actionName, approval: gates.join('+'), verdict: 'denied', detail: 'code_later' });
           return { status: 200, json: { ok: false, error: 'code_later' } };
         }
+        const view = this.#approvalView({ actionName, actionSpec, cleanArgs, candidates, gateInfo, pageHost: hostValue, page, pageNew });
+        // Members of the profile's chat may read the site and the name of the entry, but no user name and no group of the vault.
+        const pg = view.page;
+        const ownChat = view.entries?.some((e) => e.user || e.group) || pg?.unread || pg?.moreHosts || pg?.hosts.some((x) => isMoneyHost(x, this.#policy.money_hosts ?? null)) ? null
+          : this.#ownApprovalChat({ profile, actionName, actionSpec, cleanArgs, candidates, gateInfo, host: hostValue });
         let pending;
         try {
           pending = this.#approvalEngine.createPending({
             kind: 'action',
+            ...(actionSpec.approval_ttl_seconds ? { ttlMs: actionSpec.approval_ttl_seconds * 1000 } : {}),
             action: actionName,
             target: actionName,
             profile,
@@ -4022,7 +4030,7 @@ export class BrokerCore {
             scriptHash: actionSpec.sha256,
             required: gates,
             choices: ambiguous ? candidates.length : 0,
-            view: this.#approvalView({ actionName, actionSpec, cleanArgs, candidates, gateInfo, pageHost: hostValue, page, pageNew }),
+            view,
           });
         } catch (err) {
           if (entryArg !== null) {
@@ -4046,6 +4054,7 @@ export class BrokerCore {
             page,
             pageNewFor,
             tabUnread: false,
+            ownChat,
             startedAt: null,
             levelText: level?.text ?? null,
             createdAt: this.#now(),
@@ -4066,6 +4075,7 @@ export class BrokerCore {
         if (!pending.reused) {
           const notice = this.#approvalEngine.noticeFor(pending.id, {
             base2faUrl: this.#auth2faServer?.baseUrl ?? this.#policy.transport?.tailnet_origin,
+            chat: ownChat ? { key: ownChat, profile } : null,
           });
           this.emitNotice({ type: 'approval-required', ...notice, approvalId: pending.id });
         }
@@ -4094,6 +4104,7 @@ export class BrokerCore {
             satisfied: updated.satisfied,
             hasNoticeChannel: this.#hasNoticeChannel(),
             runsOnApproval: true,
+            ...(this.#actionIntents.get(pending.id)?.ownChat ? { asksInChat: true } : {}),
           },
         };
       }
@@ -4385,12 +4396,14 @@ export class BrokerCore {
     const levels = this.#policy.approval_levels ?? null;
     let level = null;
     let weak = false;
+    let money = false;
     let mustAsk = pageNew || Boolean(candidates && ['unchecked', 'unknown'].includes(pageCheckState(actionSpec)));
     if (candidates) {
       for (const c of candidates) {
         const own = this.#levelForLogin(actionName, actionSpec, c, host);
         level = stricterLevel(level, own.level);
         weak ||= own.weak;
+        money ||= own.money;
         if (!levels && own.asksEachTime) mustAsk = true;
       }
     } else if (levels) {
@@ -4402,12 +4415,59 @@ export class BrokerCore {
     let gates = level ? gatesForLevel(level, actionSpec.approval) : [...actionSpec.approval];
     const ambiguous = Boolean(candidates && candidates.length > 1);
     if (ambiguous) {
-      if (gates.includes('ask-2fa')) return { ambiguous2fa: true, gates, level, ambiguous, weak };
+      if (gates.includes('ask-2fa')) return { ambiguous2fa: true, gates, level, ambiguous, weak, money };
     }
     if ((ambiguous || mustAsk) && !gates.includes('ask') && !gates.includes('ask-2fa')) {
       gates = gates.includes('owner-turn') ? ['owner-turn', 'ask'] : ['ask'];
     }
-    return { gates, level, ambiguous, ambiguous2fa: false, mustAsk, weak };
+    return { gates, level, ambiguous, ambiguous2fa: false, mustAsk, weak, money };
+  }
+
+  /**
+   * The profile's own approval chat for this request, or null: the owner's private chat. Others can read that chat, so
+   * a bank, card or broker, a 2FA, and everything that is not certain stay private.
+   */
+  #ownApprovalChat({ profile, actionName, actionSpec, cleanArgs, candidates, gateInfo, host }) {
+    const chat = getProfilePolicy(this.#policy, profile)?.approval_chat;
+    if (!chat || gateInfo.money || !gateInfo.gates.includes('ask') || gateInfo.gates.includes('ask-2fa')) return null;
+    const moneyHosts = this.#policy.money_hosts ?? null;
+    const moneyTags = this.#policy.approval_levels?.money_tags;
+    // A plain action has no entry that says what it is for: its names and arguments may.
+    const decoded = cleanArgs.map((a) => { try { return decodeURIComponent(a); } catch { return ''; } });
+    const words = [actionName, ...actionSpec.secrets, ...cleanArgs, ...decoded].flatMap((s) => s.split(/[^\p{L}\p{N}.-]+/u));
+    if (words.some((w) => isMoneyHost(w.replace(/^[.-]+/, ''), moneyHosts))) return null;
+    const aliasesOf = (title) => {
+      const all = this.#policy.host_aliases;
+      const t = String(title ?? '').normalize('NFC');
+      return all && Object.hasOwn(all, t) ? all[t] : [];
+    };
+    try {
+      for (const ref of actionSpec.secrets) {
+        if (parseEntryRef(ref)) continue;
+        const stored = this.#vault.listEntryCandidates?.({ title: parseSecretRef(ref).entryName }) ?? [];
+        if (stored.some((c) => hasMoneyTag(c, moneyTags) || isMoneyLogin(c, { aliases: aliasesOf(c.title), moneyHosts }))) return null;
+      }
+    } catch {
+      return null;
+    }
+    // An entry with no site at all can be a bank too.
+    if (candidates && !host && candidates.some((c) => !entryUrlHost(c.url) && !c.angeliaHosts && aliasesOf(c.title).length === 0)) return null;
+    return chat;
+  }
+
+  /**
+   * Angelia started again: it cannot take a swipe on a message from before, and such a message has no code. So each
+   * open request that was asked in a profile's own chat is asked again in the private chat. One that still waits in the
+   * queue was not sent, and goes out as usual.
+   */
+  #askAgainInPrivate() {
+    const waiting = new Set(this.#daemonNotices.map((n) => n.approvalId));
+    for (const intent of this.#actionIntents.values()) {
+      if (!intent.ownChat || waiting.has(intent.id) || this.#approvalEngine.getPending(intent.id)?.status !== 'pending') continue;
+      intent.ownChat = null;
+      const notice = this.#approvalEngine.noticeFor(intent.id, { moved: { profile: intent.profile, why: 'restart' } });
+      this.emitNotice({ type: 'approval-required', ...notice, approvalId: intent.id });
+    }
   }
 
   /** A request with the owner's yes that has not run, for the same arguments and page. */
@@ -5194,6 +5254,11 @@ export class BrokerCore {
     }
     const now = this.#gatesFor(intent.actionName, actionSpec, fresh, intent.hostValue, intent.pageNewFor.length > 0);
     if (now.ambiguous2fa || now.gates.join(',') !== intent.gates.join(',') || (now.level?.text ?? null) !== intent.levelText) {
+      changed();
+      return;
+    }
+    // Asked in a chat that this request may not go to any more: the yes may come from there.
+    if (intent.ownChat && this.#ownApprovalChat({ profile: intent.profile, actionName: intent.actionName, actionSpec, cleanArgs: intent.cleanArgs, candidates: fresh, gateInfo: now, host: intent.hostValue }) !== intent.ownChat) {
       changed();
       return;
     }

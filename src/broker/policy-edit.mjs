@@ -3,11 +3,11 @@
 // validates the result with the normal policy parser before anything is written.
 //
 // An edit never adds an action, never changes a script path or a sha256 pin, and never touches
-// owners, vault, runner, transport, env targets or chats: only approval levels, profile grants,
+// owners, vault, runner, transport, env targets, chats or approval chats: only approval levels, profile grants,
 // and removal of an action.
 
 import { isDeepStrictEqual } from 'node:util';
-import { TWO_FACTOR_OFF } from './approval-text.mjs';
+import { TWO_FACTOR_OFF, timeLeft } from './approval-text.mjs';
 import { parseApprovalLevel } from './entry-select.mjs';
 import { pageCheckState } from './login-script.mjs';
 import { parseYamlLite } from './yaml-lite.mjs';
@@ -247,7 +247,7 @@ export function assertPinsKept(cur, next, removedAction) {
     const b = next.actions[name];
     if (!a || a.script !== b.script || a.sha256 !== b.sha256 || !isDeepStrictEqual(a.secrets, b.secrets) ||
       !isDeepStrictEqual(a.allow_args, b.allow_args) || a.inject !== b.inject ||
-      a.entry_arg !== b.entry_arg || a.host_arg !== b.host_arg || a.tab_arg !== b.tab_arg) {
+      a.entry_arg !== b.entry_arg || a.host_arg !== b.host_arg || a.tab_arg !== b.tab_arg || a.approval_ttl_seconds !== b.approval_ttl_seconds) {
       throw new Error(`a policy edit may not add or change action "${name}"`);
     }
   }
@@ -262,6 +262,7 @@ export function assertPinsKept(cur, next, removedAction) {
   for (const name of new Set([...Object.keys(cur.profiles), ...Object.keys(next.profiles)])) {
     if (!cur.profiles[name] || !next.profiles[name]) throw new Error(`a policy edit may not add or remove profile "${name}"`);
     if (!isDeepStrictEqual(cur.profiles[name].chats, next.profiles[name].chats)) throw new Error(`a policy edit may not change chats of "${name}"`);
+    if (cur.profiles[name].approval_chat !== next.profiles[name].approval_chat) throw new Error(`a policy edit may not change approval_chat of "${name}"`);
   }
 }
 
@@ -346,10 +347,10 @@ export function summarizePolicy(policy) {
         eff = `${floor2fa ? '2fa (own ask-2fa is the floor)' : lv.default.text}; money ${lv.money.text}; entry and group levels override`;
       }
     }
-    lines.push(`Action ${name}${a.builtin ? ' (website login on this server)' : ''}: own approval ${a.approval.join('+')}, effective ${eff}${a.entry_arg !== null ? ', vault entry' : ''}${a.host_arg !== null && a.host_arg !== undefined ? ', host checked first' : ''}${a.builtin || (a.tab_arg !== null && a.tab_arg !== undefined) ? ', asks on each new page' : ''}${pageCheckState(a) === 'unchecked' ? ', page NOT checked (asks every time; run the setup command)' : ''}`);
+    lines.push(`Action ${name}${a.builtin ? ' (website login on this server)' : ''}: own approval ${a.approval.join('+')}, effective ${eff}${a.entry_arg !== null ? ', vault entry' : ''}${a.host_arg !== null && a.host_arg !== undefined ? ', host checked first' : ''}${a.builtin || (a.tab_arg !== null && a.tab_arg !== undefined) ? ', asks on each new page' : ''}${pageCheckState(a) === 'unchecked' ? ', page NOT checked (asks every time; run the setup command)' : ''}${a.approval_ttl_seconds ? `, approval time ${timeLeft(a.approval_ttl_seconds * 1000, 'en')}` : ''}`);
   }
   for (const [name, p] of Object.entries(policy.profiles)) {
-    lines.push(`Profile ${name}: actions [${p.allow_actions.join(', ')}], secrets [${p.allow_secrets.join(', ')}]`);
+    lines.push(`Profile ${name}: actions [${p.allow_actions.join(', ')}], secrets [${p.allow_secrets.join(', ')}]${p.approval_chat ? `, asks in ${p.approval_chat}` : ''}`);
   }
   return lines.join('\n');
 }
