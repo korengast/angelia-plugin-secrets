@@ -913,7 +913,7 @@ export function parseAndValidatePolicy(rawText, opts = {}) {
       let approvalTtl = null;
       if (Object.hasOwn(rawAction, 'approval_ttl_seconds')) {
         if (entryArg !== null) throw new Error(ttlNotForLogin(`policy.actions.${actionName}`));
-        approvalTtl = assertIntRange(rawAction.approval_ttl_seconds, 60, 900, `policy.actions.${actionName}.approval_ttl_seconds`);
+        approvalTtl = assertIntRange(rawAction.approval_ttl_seconds, 60, 43200, `policy.actions.${actionName}.approval_ttl_seconds`);
       }
 
       Object.defineProperty(actions, actionName, {
@@ -1073,6 +1073,10 @@ export function parseAndValidatePolicy(rawText, opts = {}) {
   }
 
   const approvalLevels = parseApprovalLevels(doc.approval_levels, actions);
+  // A yes that may come hours later is for one run of what the message shows, never for a time.
+  for (const [name, level] of Object.entries(approvalLevels?.actions ?? {})) {
+    if (level.level === 'window' && actions[name].approval_ttl_seconds) throw new Error(`policy.approval_levels.actions.${name} cannot be a window: the action has approval_ttl_seconds, so each run needs its own yes (use every or 2fa)`);
+  }
   const hostAliases = parseHostAliases(doc.host_aliases);
   const moneyHosts = parseMoneyHosts(doc.money_hosts);
 

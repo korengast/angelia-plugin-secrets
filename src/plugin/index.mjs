@@ -32,6 +32,7 @@ import { createKeychain } from '../shared/keychain.mjs';
 import { feedClaudeLoginCode, runGhLoginWithToken, verifyTmuxPaneExists } from './claude-login.mjs';
 import { effectiveOwners, isInstanceOwnerDm, ownerIdFromInbound, ownerIdInSharedChat } from './owner-gate.mjs';
 import { parsePolicyCommand, weakDefaultNote } from './policy-command.mjs';
+import { OpenRequestStore } from '../broker/open-requests.mjs';
 import { LoginPageStore } from '../broker/login-pages.mjs';
 import { answerOriginRequest, runOriginRelayLoop } from './origin-relay.mjs';
 import { BrokerSocketClient, InProcessBrokerClient } from './socket-client.mjs';
@@ -428,12 +429,28 @@ function registerImpl(api, testOverrides) {
     return sent || ended;
   }
 
+  /**
+   * A line about a request, for the chat that it came from. With a source, so the agent there reads it at its next turn.
+   * @returns {Promise<boolean>} false: that chat cannot take it, and the owner's private chat gets it
+   */
+  async function postInAgentChat({ post: { key, profile }, text, texts }) {
+    if (!key || profileForChatKey(api.cfg, key) !== profile) return false;
+    try {
+      await runtimeRef.send(key, texts?.[langForChatKey(api.cfg, key)] ?? text, { source: 'secrets' });
+      return true;
+    } catch (err) {
+      api.log?.(`a line about a request was not sent to ${key}: ${cleanErrorText(err?.message || String(err))}`);
+      return false;
+    }
+  }
+
   /** @returns {Promise<boolean>} did it go out? */
   async function deliverNotice(item) {
     if (!runtimeRef) {
       api.log?.('dropped secrets notice: runtime sender is unavailable (refusing LLM notifyOwner fallback)');
       return false;
     }
+    if (item.post && await postInAgentChat(item)) return true;
     if (item.reply?.chat) {
       const moved = await askInOwnChat(item);
       if (moved === null) return true;
@@ -681,6 +698,8 @@ function registerImpl(api, testOverrides) {
     twoFactorStore.load();
     const loginPages = new LoginPageStore(join(localStateDir, 'login-pages.json'), { workspaceDirs });
     const loginPagesProblem = loginPages.load({ actions: Object.keys(policy.actions) });
+    const openRequests = new OpenRequestStore(join(localStateDir, 'open-requests.json'), { workspaceDirs });
+    const openRequestsProblem = openRequests.load();
     const approvalEngine = new ApprovalEngine({ twoFactorStore });
     const localTunnelManager = testOverrides?.tunnelManager ?? new TunnelManager({
       // Local mode (no broker): resolve each tool once, to an absolute path.
@@ -703,6 +722,7 @@ function registerImpl(api, testOverrides) {
       approvalEngine,
       audit,
       loginPages,
+      openRequests,
       readTabUrl: testOverrides?.readTabUrl,
       tunnelManager: localTunnelManager,
       stagingRoot,
@@ -717,8 +737,13 @@ function registerImpl(api, testOverrides) {
       enforceDistinctRunnerUid: false,
       keychain: canAutoUnlock ? createKeychain(testOverrides?.runSecurity ? { run: testOverrides.runSecurity } : {}) : null,
       allowSameUidFallback: true,
-      onNotice: (notice) => {
-        void sendNoticeToOwner(notice);
+      onNotice: async (notice) => {
+        // At a start the platform may not be connected yet. A line for an agent's chat is tried again.
+        for (let n = 0; ; n++) {
+          if (await sendNoticeToOwner(notice)) return true;
+          if (!notice.post || n >= 20 || pollStopped) return false;
+          await new Promise((resolve) => { setTimeout(resolve, 15_000).unref?.(); });
+        }
       },
     });
     for (const alert of pendingStartupAlerts) {
@@ -728,6 +753,10 @@ function registerImpl(api, testOverrides) {
     if (loginPagesProblem) {
       localBroker.emitNotice({ type: 'login-pages-unusable', text: `Secrets: ${loginPagesProblem}. Each login page asks again.` });
     }
+    if (openRequestsProblem) {
+      localBroker.emitNotice({ type: 'open-requests-unusable', text: `Secrets: the list of open requests cannot be read (${openRequestsProblem}). Requests from before the restart have ended; the agents must ask again.` });
+    }
+    localBroker.reportLostRequests();
     client = new InProcessBrokerClient(localBroker);
     void startAutoUnlock();
     return client;

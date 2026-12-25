@@ -27,12 +27,18 @@ function span(ms, he) {
   return he ? heCount(min, 'דקה אחת', 'שתי דקות', 'דקות') : enCount(min, 'minute');
 }
 
-/** The time that is left, in whole minutes, never more than there is (up to a few seconds for the way here). */
+/** The time that is left, in hours and whole minutes, never more than there is (up to a few seconds for the way here). */
 export function timeLeft(ms, lang) {
   const he = lang === 'he';
   const min = Math.floor((ms + 5_000) / 60_000);
   if (min < 1) return he ? 'פחות מדקה' : 'less than a minute';
-  return he ? heCount(min, 'דקה אחת', 'שתי דקות', 'דקות') : enCount(min, 'minute');
+  const minutes = (n) => (he ? heCount(n, 'דקה אחת', 'שתי דקות', 'דקות') : enCount(n, 'minute'));
+  if (min < 120) return minutes(min);
+  const h = Math.floor(min / 60);
+  const hours = he ? heCount(h, 'שעה אחת', 'שעתיים', 'שעות') : enCount(h, 'hour');
+  const rest = min % 60;
+  if (rest === 0) return hours;
+  return he ? `${hours} ו${rest > 2 ? '-' : ''}${minutes(rest)}` : `${hours} ${minutes(rest)}`;
 }
 
 const EN = {
@@ -61,6 +67,7 @@ const EN = {
   unchecked: 'the old login script does not check the page. Run scripts/setup-easy-login.mjs, then /restart',
   unknown: 'the login script cannot be read or does not match its pin',
   weak: (level) => `a bank, card or broker, and your level is ${level}`,
+  request: (ref) => ` (request ${ref})`,
   scope: {
     once: (login) => `Your yes: for one ${login ? 'login' : 'run'} only`,
     window: (t, o) => `Your yes: for ${t}, ${o.command ? 'the same command' : 'this entry'}${o.host ? ' on this host' : ''}${o.pages ? ', on pages you approved' : ''}, without asking again`,
@@ -105,6 +112,7 @@ const HE = {
   unchecked: `סקריפט הכניסה הישן לא בודק את העמוד. הרץ ${iso('scripts/setup-easy-login.mjs')} ואז ${iso('/restart')}`,
   unknown: 'אי אפשר לקרוא את סקריפט הכניסה, או שהוא לא תואם למה שאושר',
   weak: (level) => `בנק, כרטיס אשראי או ברוקר, והרמה שהגדרת היא ${iso(level)}`,
+  request: (ref) => ` (בקשה ${iso(ref)})`,
   scope: {
     once: (login) => `האישור: ${login ? 'לכניסה' : 'להרצה'} אחת בלבד`,
     window: (t, o) => `האישור: למשך ${t}, ${o.command ? 'לאותה פקודה' : 'לרשומה הזו'}${o.host ? ' באתר הזה' : ''}${o.pages ? ', בעמודים שאישרת' : ''}, בלי לשאול שוב`,
@@ -181,7 +189,7 @@ function render(lang, r) {
   if (v.check === 'unchecked' || v.check === 'unknown') warn.push(t[v.check]);
   if (v.weakLevel) warn.push(t.weak(v.weakLevel));
   if (warn.length > 0) lines.push(`⚠️ ${warn[0].charAt(0).toUpperCase()}${warn[0].slice(1)}${warn.slice(1).map((w) => `; ${w}`).join('')}`);
-  if (r.kind === 'action') lines.push(scopeLine(t, he, v));
+  if (r.kind === 'action') lines.push(`${scopeLine(t, he, v)}${r.ref ? t.request(r.ref) : ''}`);
 
   const time = span(r.ttlMs, he);
   const approve = `/secret approve ${r.code}${r.choices ? ` <1-${r.choices}>` : ''}`;
@@ -268,6 +276,47 @@ export function twoFactorLockNotice({ lockedMs, codesOffMs, passkeys }) {
   }
   return both(`Secrets: ${en.join(' ')} If this was not you, somebody has your 2FA links. To end it now, in a terminal: ${cmd}`,
     `כספת: ${he.join(' ')} אם זה לא אתה, למישהו יש את קישורי ה-2FA שלך. לסיום מיידי, במסוף: ${iso(cmd)}`);
+}
+
+/**
+ * How a request with its own approval time ended, for the chat it came from: the agent may wait no more. Fixed words
+ * only: never an argument, an output of the script or an error text.
+ */
+export function requestEndNotice({ action, ref, how, exitCode = null }) {
+  const en = `${clean(action)} (request ${clean(ref)})`;
+  const he = `${clean(action)} (בקשה ${clean(ref)})`;
+  const again = { en: 'If it is still needed, ask again.', he: 'אם זה עדיין נחוץ, צריך לבקש שוב.' };
+  const check = { en: 'Check what it did before you ask again.', he: 'צריך לבדוק מה הוא עשה לפני שמבקשים שוב.' };
+  const code = Number.isInteger(exitCode) ? { en: ` (exit code ${exitCode})`, he: ` (קוד יציאה ${exitCode})` } : { en: '', he: '' };
+  const [e, h] = {
+    done: [`${en} was approved and has run.`, `${he} אושר ורץ בהצלחה.`],
+    failed: [`${en} ran and ended with an error${code.en}. ${check.en}`, `${he} רץ והסתיים בשגיאה${code.he}. ${check.he}`],
+    timeout: [`${en} ran too long and was stopped. ${check.en}`, `${he} רץ יותר מדי זמן ונעצר. ${check.he}`],
+    unknown: [`${en} started, and an error of the service hides its result. ${check.en}`, `${he} התחיל, ובגלל שגיאה בשירות התוצאה לא ידועה. ${check.he}`],
+    denied: [`${en} was refused. It did not run.`, `${he} נדחה. הוא לא רץ.`],
+    expired: [`Nobody answered ${en} in time. It did not run. ${again.en}`, `אף אחד לא ענה בזמן על ${he}. הוא לא רץ. ${again.he}`],
+    unused: [`${en} was approved but could not start in time, so the yes has ended. It did not run. ${again.en}`, `${he} אושר אבל לא יכול היה להתחיל בזמן, ולכן האישור הסתיים. הוא לא רץ. ${again.he}`],
+    locked: [`${en} was approved, but the vault is locked. It did not run. An owner must unlock the vault first. ${again.en}`, `${he} אושר, אבל הכספת נעולה. הוא לא רץ. קודם בעלים של הכספת צריך לפתוח אותה. ${again.he}`],
+    changed: [`The script, the policy or the vault changed after ${en} was asked. It did not run. ${again.en}`, `הסקריפט, המדיניות או הכספת השתנו אחרי הבקשה ${he}. הוא לא רץ. ${again.he}`],
+    'not-run': [`${en} could not start. It did not run. ${again.en}`, `${he} לא יכול היה להתחיל. הוא לא רץ. ${again.he}`],
+  }[how];
+  return both(`Secrets: ${e}`, `כספת: ${h}`);
+}
+
+/** The service started again: the requests of one chat that it lost. `running`: these had started. */
+export function lostRequestsNotice({ waiting, running }) {
+  const names = (list, word) => list.map((r) => `${clean(r.action)} (${word} ${clean(r.ref)})`).join(', ');
+  const en = [];
+  const he = [];
+  if (waiting.length > 0) {
+    en.push(`These requests have ended without a run, and nobody can answer them any more: ${names(waiting, 'request')}. Ask again for what is still needed.`);
+    he.push(`הבקשות האלה הסתיימו בלי לרוץ, ואי אפשר יותר לענות עליהן: ${names(waiting, 'בקשה')}. מה שעדיין נחוץ, צריך לבקש שוב.`);
+  }
+  if (running.length > 0) {
+    en.push(`These had started, and it is not known if they finished: ${names(running, 'request')}. Check what they did before you ask again.`);
+    he.push(`אלה כבר התחילו, ולא ידוע אם הסתיימו: ${names(running, 'בקשה')}. צריך לבדוק מה הן עשו לפני שמבקשים שוב.`);
+  }
+  return both(`Secrets: the service started again. ${en.join(' ')}`, `כספת: השירות הופעל מחדש. ${he.join(' ')}`);
 }
 
 /** One text per language for a request. */

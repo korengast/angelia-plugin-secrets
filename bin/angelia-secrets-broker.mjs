@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { ApprovalEngine, TwoFactorStore } from '../src/broker/approvals.mjs';
 import { LoginPageStore } from '../src/broker/login-pages.mjs';
+import { OpenRequestStore } from '../src/broker/open-requests.mjs';
 import { BrokerCore } from '../src/broker/core.mjs';
 import { loadPolicy } from '../src/broker/policy.mjs';
 import { LOGIN_SOCKET } from '../src/login-browser/request.mjs';
@@ -290,6 +291,9 @@ export async function createBrokerFromOptions(opts, { env = process.env, pid = p
   const loginPages = new LoginPageStore(join(opts.stateDir, 'login-pages.json'), { workspaceDirs: combinedWorkspaceDirs });
   const loginPagesProblem = loginPages.load({ actions: Object.keys(policy.actions) });
 
+  const openRequests = new OpenRequestStore(join(opts.stateDir, 'open-requests.json'), { workspaceDirs: combinedWorkspaceDirs });
+  const openRequestsProblem = openRequests.load();
+
   const approvalEngine = new ApprovalEngine({
     twoFactorStore,
     onSecurityAlert: (alert) => broker?.emitNotice(alert),
@@ -328,6 +332,7 @@ export async function createBrokerFromOptions(opts, { env = process.env, pid = p
     audit,
     auth2faServer,
     loginPages,
+    openRequests,
     loginSocket: env.ANGELIA_SECRETS_LOGIN_SOCKET || LOGIN_SOCKET,
     tunnelManager,
     stagingRoot,
@@ -343,6 +348,8 @@ export async function createBrokerFromOptions(opts, { env = process.env, pid = p
     broker.emitNotice(alert);
   }
   if (loginPagesProblem) broker.emitNotice({ type: 'login-pages-unusable', text: `Secrets: ${loginPagesProblem}. Each login page asks again.` });
+  if (openRequestsProblem) broker.emitNotice({ type: 'open-requests-unusable', text: `Secrets: the service started again, and its list of open requests cannot be read (${openRequestsProblem}). Requests from before have ended; the agents must ask again.` });
+  broker.reportLostRequests();
 
   const listenFds = parseSystemdListenFds(env, pid);
   clearListenEnv(env);

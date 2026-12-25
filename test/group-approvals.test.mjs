@@ -8,6 +8,7 @@ import * as kdbxweb from '../vendor/kdbxweb.mjs';
 import { ApprovalEngine } from '../src/broker/approvals.mjs';
 import { BrokerCore } from '../src/broker/core.mjs';
 import { LoginPageStore } from '../src/broker/login-pages.mjs';
+import { OpenRequestStore } from '../src/broker/open-requests.mjs';
 import { applyPolicyEdit, assertPinsKept, summarizePolicy } from '../src/broker/policy-edit.mjs';
 import { parseAndValidatePolicy } from '../src/broker/policy.mjs';
 import { AuditLogger } from '../src/broker/security/audit.mjs';
@@ -16,7 +17,7 @@ import { KdbxVault, toArrayBuffer } from '../src/broker/storage/kdbx.mjs';
 import { UnlockManager } from '../src/broker/storage/unlock.mjs';
 import { checkSecretsConfig, profileChatProblem } from '../src/plugin/checks.mjs';
 import { registerWithTestOverridesForTests } from '../src/plugin/index.mjs';
-import { holdsApprovalSecret } from '../src/plugin/swipe-answers.mjs';
+import { holdsApprovalSecret, readAnswer } from '../src/plugin/swipe-answers.mjs';
 import { makeTempDir, sha256Hex } from './helpers/index.mjs';
 
 const PHONE = '15550100001';
@@ -33,7 +34,7 @@ const until = async (ok, what) => { for (let n = 0; n < 1000; n++) { if (ok()) r
 
 const PROBE = `#!${process.execPath}
 process.stdin.resume();
-process.stdin.on('end', () => process.stdout.write(JSON.stringify({ ok: true }) + '\\n'));
+process.stdin.on('end', () => { process.stdout.write('RAW-OUTPUT ' + process.argv[2] + '\\n'); if (process.argv[2] === 'broken') process.exitCode = 3; });
 `;
 
 const ENTRIES = [
@@ -93,18 +94,21 @@ ${chat ? `    approval_chat: "${chat}"\n` : ''}  me:
     chats: ["${GROUP2}"]
 ${levels}`;
 
-async function setup(t, { policy = {}, features = ['reply-handler'], route = {}, profile = {}, homeProfile = {}, routes = null, limits = {}, approvalChat = OWNER } = {}) {
+async function setup(t, { policy = {}, features = ['reply-handler'], route = {}, profile = {}, homeProfile = {}, routes = null, limits = {}, approvalChat = OWNER, before = null, pollMs = 0, broker = {} } = {}) {
   const dir = makeTempDir(t);
+  const store = new OpenRequestStore(join(dir, 'open-requests.json'), { forbidGit: false });
+  if (before) { writeFileSync(join(dir, 'open-requests.json'), before, { mode: 0o600 }); store.load(); }
   await makeVault(join(dir, 'v.kdbx'));
   const script = join(dir, 'probe.cjs');
   writeFileSync(script, PROBE, { mode: 0o700 });
   const parsed = parseAndValidatePolicy(policyText(dir, script, policy));
   const vault = createVaultFromPolicy(parsed, { kdf: KDF });
   await vault.open(PASS);
-  const h = { sent: [], logs: [], tracked: new Map(), n: 0, skip: 0, dir, script, fail: null, slow: 0 };
+  const h = { sent: [], logs: [], tracked: new Map(), store, vault, n: 0, skip: 0, dir, script, fail: null, slow: 0 };
   h.engine = new ApprovalEngine({ now: () => Date.now() + h.skip, twoFactorStore: { hasEnrolledFactors: () => true, summary: () => ({}) } });
   h.broker = new BrokerCore({
     policy: parsed, vault, unlockManager: new UnlockManager({ vault, mode: 'sealed' }), stagingRoot: join(dir, 'staging'), platform: 'linux',
+    now: () => Date.now() + h.skip, openRequests: store, ...broker,
     approvalEngine: h.engine, loginPages: new LoginPageStore(null), audit: new AuditLogger(join(dir, 'audit.jsonl')),
     twoFactorStore: { hasEnrolledFactors: () => true, summary: () => ({}) }, auth2faServer: { baseUrl: 'https://box.example' },
     enforceRootOwnership: false, enforceRootSocketParent: false, allowInsecureDaemonRoutes: true, requireChatAuth: false, allowSameUidFallback: true, allowNoCgroup: true,
@@ -128,7 +132,7 @@ async function setup(t, { policy = {}, features = ['reply-handler'], route = {},
       onStart: (fn) => { h.start = fn; }, onStop: (fn) => { h.stop = fn; }, registerChatCommand: (c) => { h.command = c; },
       registerReplyHandler: (x) => { h.handler = x; }, registerApiRoute: (r) => { h.api[r.path] = r; }, registerConfigChecker: (fn) => { h.check = fn; },
       registerTurnHook: () => {}, registerStatusProvider: () => {},
-    }, { swipeLimits: limits });
+    }, { swipeLimits: limits, ...(pollMs ? { pollBackoff: { baseMs: pollMs } } : {}) });
     await h.start({ send: async (key, text, o) => {
       const why = h.fail?.(key, o);
       if (why) throw new Error(why);
@@ -254,9 +258,6 @@ test('money, 2FA, unknown sites, user names and another profile stay in the priv
     ['a money tag', 'login', ['Tagged', 'tagged.example']],
     ['money_hosts', 'login', ['Site', 'site.example'], { top: 'money_hosts: [site.example]\n' }],
     ['a named level does not change that', 'login', ['Bank-Demo', 'www.discountbank.co.il'], { levels: 'approval_levels: {default: every, entries: {"Bank-Demo": "window:8h"}}\n' }],
-    ['a stored key of a payment site', 'pay', ['now']],
-    ['a bank in an argument', 'deploy', ['--to=https://paypal.com/x']],
-    ['a bank in an encoded argument', 'deploy', ['u=https%3A%2F%2Fpaypal.com']],
     ['an entry with no site', 'use-entry', ['NoSite']],
     ['several entries with user names', 'login', ['Twin', 'twin.example']],
     ['2FA of the action', 'strong', ['now']],
@@ -273,7 +274,11 @@ test('money, 2FA, unknown sites, user names and another profile stay in the priv
     });
   }
   const h = await setup(t);
-  for (const [action, args] of [['login', ['Site', 'site.example']], ['use-entry', ['Site']]]) assert.deepEqual((await h.ask(action, args)).msgs.map((m) => m.key), [GROUP], action);
+  for (const [action, args] of [
+    ['login', ['Site', 'site.example']], ['use-entry', ['Site']],
+    // A pinned script that spends: the policy put it there.
+    ['pay', ['now']], ['deploy', ['--to=https://paypal.com/x']],
+  ]) assert.deepEqual((await h.ask(action, args)).msgs.map((m) => m.key), [GROUP], action);
   h.clean();
 });
 
@@ -397,8 +402,8 @@ test('the policy changed after the request: the yes runs nothing', async (t) => 
 test('approval_ttl_seconds: the default, the limits, the message, and what cannot have it', async (t) => {
   const parse = (o) => parseAndValidatePolicy(policyText('/var/lib/x', '/etc/x/probe.cjs', o));
   assert.equal(parse({}).actions.deploy.approval_ttl_seconds, undefined);
-  for (const ok of [60, 600, 900]) assert.equal(parse({ ttl: ok }).actions.deploy.approval_ttl_seconds, ok);
-  for (const bad of [59, 901, 0, -5, '"600"', 1.5, 'true', 'null']) assert.throws(() => parse({ ttl: bad }), /policy\.actions\.deploy\.approval_ttl_seconds must be an integer between 60 and 900/, String(bad));
+  for (const ok of [60, 600, 43200]) assert.equal(parse({ ttl: ok }).actions.deploy.approval_ttl_seconds, ok);
+  for (const bad of [59, 43201, 0, -5, '"600"', 1.5, 'true', 'null']) assert.throws(() => parse({ ttl: bad }), /policy\.actions\.deploy\.approval_ttl_seconds must be an integer between 60 and 43200/, String(bad));
   assert.throws(() => parse({ login: '    approval_ttl_seconds: 600\n' }), /policy\.actions\.login\.approval_ttl_seconds is not for a login/);
   assert.throws(() => parse({ login: '    approval_ttl_seconds: 300\n' }), /not for a login/);
   const web = policyText('/var/lib/x', '/etc/x/probe.cjs').replace('actions:\n', 'actions:\n  web-login: {builtin: login-browser, approval: ask, approval_ttl_seconds: 600}\n');
@@ -466,4 +471,183 @@ test('profileChatProblem: a topic of a Telegram group, and a route owner in anot
   assert.equal(at({ ...g, thread: '7' }, 'telegram:-100'), 'no-route');
   assert.equal(at({ ...g, owners: [] }, 'telegram:-100'), 'no-owner');
   assert.equal(at({ platform: 'whatsapp', chat: '1@g.us', owners: [LID] }, 'whatsapp:1@g.us', [`whatsapp:${LID}@lid`]), null);
+});
+
+const LONG = { policy: { ttl: 43200 }, pollMs: 20 };
+/** The lines that ended a request, for the chat of the agent. */
+const ends = (h) => h.sent.filter((m) => /^Secrets: .*\(request|^Secrets: Nobody/.test(m.text));
+
+test('"approved" is a yes, as the whole message only', async (t) => {
+  for (const x of ['approved', 'Approved.', ' APPROVED! ']) assert.deepEqual(readAnswer(x), { yes: true, choice: null }, x);
+  assert.deepEqual(readAnswer('approved 2'), { yes: true, choice: 2 });
+  for (const x of ['approve', 'approved, but later', 'not approved', 'ok', 'sure', 'approved yes', 'אושר', '👍', '']) assert.equal(readAnswer(x), null, x);
+  const h = await setup(t);
+  const a = await h.ask();
+  assert.match(await h.reply(a.msg, 'approved?'), /^Nothing was approved/);
+  assert.match(await h.reply(a.msg, 'Approved'), /^Approved: /);
+  assert.equal((await a.done()).ok, true);
+});
+
+test('a long time: the message, the yes hours later, one run, and one line with the result', async (t) => {
+  const h = await setup(t, LONG);
+  const hash = sha256Hex('a picture');
+  const a = await h.ask('deploy', ['post', hash]);
+  assert.match(a.msg.text, new RegExp(`for one run only \\(request .?${a.id.slice(0, 6)}`));
+  assert.match(a.msg.text, /\(12 hours\)$/);
+  assert.ok(a.msg.text.includes(hash), 'the whole hash is shown');
+  assert.equal(a.r.resultInChat, true);
+  h.skip = 11.5 * 3_600_000;
+  assert.match(await h.reply(a.msg, 'yes'), /^Approved/);
+  await until(() => ends(h).length === 1 && h.store.list().length === 0, 'the line, and its receipt');
+  const [line] = ends(h);
+  assert.equal(line.key, GROUP);
+  assert.match(line.text, /deploy.* \(request .*\) was approved and has run\.$/);
+  assert.doesNotMatch(line.text, /RAW-OUTPUT|post/);
+  // The agent can still ask, once, and nothing runs again.
+  h.skip += 50 * 60_000;
+  const out = await a.done();
+  assert.equal(out.ok, true);
+  assert.match(out.stdout, /RAW-OUTPUT post/);
+  assert.equal(readFileSync(join(h.dir, 'audit.jsonl'), 'utf8').split('\n').filter((l) => /"action-start"/.test(l)).length, 1);
+  await pause(100);
+  assert.equal(ends(h).length, 1);
+  h.clean();
+});
+
+test('every other end says so in the chat of the request, in its language', async (t) => {
+  const end = async (h, want) => {
+    await until(() => h.sent.some((m) => want.test(m.text)), String(want));
+    const m = h.sent.filter((x) => want.test(x.text));
+    assert.equal(m.length, 1, JSON.stringify(h.sent.map((x) => x.text)));
+    assert.equal(m[0].key, GROUP);
+    assert.doesNotMatch(m[0].text, /RAW-OUTPUT/);
+  };
+  const h = await setup(t, LONG);
+  await h.reply((await h.ask('deploy', ['broken'])).msg, 'yes');
+  await end(h, /ended with an error \(exit code 3\)/);
+  await h.reply((await h.ask('deploy', ['b'])).msg, 'no');
+  await end(h, /was refused\. It did not run/);
+  const locked = await h.ask('deploy', ['c']);
+  h.vault.lock();
+  await h.reply(locked.msg, 'yes');
+  await end(h, /the vault is locked\. It did not run/);
+  await h.vault.open(PASS);
+  const changed = await h.ask('deploy', ['d']);
+  const { actions } = h.broker.policy;
+  h.broker.policy.actions = { ...actions, deploy: { ...actions.deploy, sha256: 'b'.repeat(64) } };
+  await h.reply(changed.msg, 'yes');
+  await end(h, /changed after .* was asked\. It did not run/);
+  h.broker.policy.actions = actions;
+  await h.ask('deploy', ['e']);
+  h.skip = 12.1 * 3_600_000;
+  await end(h, /Nobody answered .* in time\. It did not run/);
+  await until(() => h.store.list().length === 0, 'the receipt');
+
+  const he = await setup(t, { ...LONG, profile: { language: 'he' } });
+  await he.reply((await he.ask()).msg, 'כן');
+  await end(he, /אושר ורץ בהצלחה/);
+});
+
+test('an action with the default time gets no such line, and a chat that cannot take one leaves it to the owner', async (t) => {
+  const h = await setup(t);
+  const a = await h.ask();
+  assert.equal(a.r.resultInChat, undefined);
+  await h.reply(a.msg, 'yes');
+  await a.done();
+  await h.flush();
+  assert.equal(ends(h).length, 0);
+  assert.equal(h.store.list().length, 0);
+
+  const g = await setup(t, LONG);
+  const b = await g.ask();
+  g.fail = (k) => k === GROUP && 'whatsapp: gone';
+  await g.command_(`deny ${g.code(b.id)}`);
+  await until(() => ends(g).length > 0, 'the line');
+  assert.deepEqual(ends(g).map((m) => m.key), [OWNER]);
+});
+
+test('the yes starts a short time: a request that cannot start in it ends', () => {
+  let now = 1_000_000;
+  const e = new ApprovalEngine({ now: () => now });
+  const p = e.createPending({ action: 'x', profile: 'p', chatKey: 'c', ttlMs: 43_200_000 });
+  now += 1000;
+  e.decideAskByCode({ code: e.noticeFor(p.id).reply.code });
+  assert.equal(e.getPending(p.id).status, 'approved');
+  assert.equal(e.getPending(p.id).expiresAt, now + 300_000);
+  now += 300_001;
+  assert.throws(() => e.consumeApproval(p.id, { action: 'x', profile: 'p', chatKey: 'c', argHash: p.argHash }), /expired/);
+});
+
+test('open requests: the same one gives no second message, and a loop is stopped with room for short ones', async (t) => {
+  const h = await setup(t, LONG);
+  const a = await h.ask('deploy', ['1']);
+  const again = await h.ask('deploy', ['1']);
+  assert.equal(again.id, a.id);
+  assert.equal(again.msgs.length, 0);
+  for (const x of ['2', '3', '4', '5']) await h.ask('deploy', [x]);
+  h.skip = 11 * 60_000; // past the limit for each 10 minutes
+  const more = await h.ask('deploy', ['6']);
+  assert.equal(more.r.http, 429);
+  assert.match(more.r.error, /already has 5 open requests with a long approval time/);
+  assert.equal(more.msgs.length, 0);
+  assert.equal((await h.ask('pay', ['x'])).r.status, 'approval_required');
+});
+
+test('the message shows the whole text up to the limit; a longer one is refused and nobody is asked', async (t) => {
+  const h = await setup(t, LONG);
+  const words = (n) => Array.from({ length: 5 }, (_, i) => String(i).repeat(n));
+  const fits = await h.ask('deploy', words(190));
+  assert.equal(fits.r.status, 'approval_required', JSON.stringify(fits.r));
+  for (const w of words(190)) assert.ok(fits.msg.text.includes(`"${w}"`));
+  const long = await h.ask('deploy', words(200));
+  assert.equal(long.r.http, 400);
+  assert.match(long.r.error, /exceed approval display limit \(1024 chars\)/);
+  assert.equal(long.msgs.length, 0);
+});
+
+test('a window for an action with its own approval time is a policy error', () => {
+  const parse = (level) => parseAndValidatePolicy(policyText('/var/lib/x', '/etc/x/probe.cjs', { ttl: 600, levels: `approval_levels: {actions: {deploy: "${level}"}}\n` }));
+  assert.throws(() => parse('window:1h'), /approval_levels\.actions\.deploy cannot be a window/);
+  assert.equal(parse('every').actions.deploy.approval_ttl_seconds, 600);
+});
+
+test('a broker that starts again, also after a crash, says in the chat which requests it lost', async (t) => {
+  const old = await setup(t, LONG);
+  const a = await old.ask('deploy', ['secret words']);
+  const b = await old.ask('login', ['Site', 'site.example']);
+  const file = join(old.dir, 'open-requests.json');
+  assert.doesNotMatch(readFileSync(file, 'utf8'), /secret words|site\.example/);
+  assert.doesNotMatch(readFileSync(file, 'utf8'), CODE_RE);
+  const doc = JSON.parse(readFileSync(file, 'utf8'));
+  doc.requests.push({ ...doc.requests[0], id: 'c'.repeat(32), started: true });
+
+  const h = await setup(t, { ...LONG, before: JSON.stringify(doc) });
+  h.broker.reportLostRequests();
+  await until(() => h.sent.length > 0 && h.store.list().length === 0, 'the line, said once');
+  assert.deepEqual(h.sent.map((m) => m.key), [GROUP]);
+  const { text } = h.sent[0];
+  assert.match(text, new RegExp(`started again\\. These requests have ended without a run.*deploy.*${a.id.slice(0, 6)}.*login.*${b.id.slice(0, 6)}`));
+  assert.match(text, /had started, and it is not known if they finished: .*cccccc/);
+  assert.equal((await h.run('deploy', ['secret words'], { approvalId: a.id, waitMs: 0 })).ok, false);
+
+  const bad = new OpenRequestStore(join(h.dir, 'open-requests.json'), { forbidGit: false });
+  writeFileSync(join(h.dir, 'open-requests.json'), '{"version":1,"requests":[{"id":"x"}]}', { mode: 0o600 });
+  assert.match(bad.load(), /damaged record/);
+  assert.deepEqual(bad.list(), []);
+});
+
+test('a late yes that meets a full queue starts by itself a little later, with no agent that waits', async (t) => {
+  const h = await setup(t, { ...LONG, broker: { maxRunsPerProfilePerMin: 1 } });
+  const [a, b] = [await h.ask('deploy', ['1']), await h.ask('deploy', ['2'])];
+  await h.reply(a.msg, 'yes');
+  await until(() => ends(h).length === 1, 'the first');
+  await h.reply(b.msg, 'yes');
+  await pause(50);
+  assert.equal(ends(h).length, 1);
+  const again = await h.ask('deploy', ['2']);
+  assert.equal(again.id, undefined, 'full, and nobody is asked twice');
+  assert.equal(again.msgs.length, 0);
+  h.skip = 61_000;
+  for (let n = 0; n < 700 && ends(h).length < 2; n++) await pause(10);
+  assert.match(ends(h)[1].text, /was approved and has run/);
 });

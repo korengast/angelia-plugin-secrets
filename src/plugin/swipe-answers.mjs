@@ -1,4 +1,4 @@
-// Swipe answers ("כן", "no", "yes 2") to approval messages.
+// Swipe answers ("כן", "no", "approved", "yes 2") to approval messages.
 //
 // The core calls the plugin only for a reply to a message id that the plugin sent. This file keeps, in
 // memory, which request each id stands for, and reads the answer. It decides nothing: a clear answer of an
@@ -134,7 +134,7 @@ export function maskApprovalCodes(text) {
 export function readAnswer(text) {
   const t = String(text ?? '').normalize('NFKC').replace(/\p{Cf}/gu, '').trim().replace(/[.!]+$/, '').trim().toLowerCase();
   if (t === 'no' || t === 'לא') return { yes: false, choice: null };
-  const m = /^(?:yes|כן)(?:[ ,]*([0-9]{1,3}))?$/.exec(t);
+  const m = /^(?:yes|approved|כן)(?:[ ,]*([0-9]{1,3}))?$/.exec(t);
   return m ? { yes: true, choice: m[1] === undefined ? null : Number(m[1]) } : null;
 }
 

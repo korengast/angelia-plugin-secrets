@@ -31,6 +31,9 @@ const TOTP_FAIL_WINDOW_MS = 24 * 3_600_000;
 const MAX_TOTP_FAILS_PER_WINDOW = 20;
 const MAX_TOTAL_PENDING = 64;
 const MAX_PROFILE_PENDING = 8;
+// Requests that wait for hours: fewer, so they leave room for a login or another short request of the same profile.
+const LONG_TTL_MS = 15 * 60_000;
+const MAX_PROFILE_LONG_PENDING = 5;
 const CREATE_RATE_WINDOW_MS = 10 * 60_000;
 const CREATE_RATE_LIMIT = 5;
 const MAX_CREATE_RATE_KEYS = 256;
@@ -1211,6 +1214,9 @@ function normalizeAskCode(raw) {
     .toUpperCase();
 }
 
+/** How the messages name one request: the start of its id, which the agent has. It approves nothing. */
+export const requestRef = (id) => String(id).slice(0, 6);
+
 export function hashActionArgs(args = []) {
   return createHash('sha256').update(JSON.stringify(args), 'utf8').digest('hex');
 }
@@ -1306,6 +1312,7 @@ export class ApprovalEngine {
     required = ['ask'],
     ttlMs = CHALLENGE_TTL_MS,
     choices = 0,
+    named = false, // the message has the start of the id, for a later line about this request
     view = null, // what the message says (approval-text.mjs); null: only the action and its arguments
   }) {
     this.#pruneExpired();
@@ -1323,10 +1330,14 @@ export class ApprovalEngine {
 
     let activeTotal = 0;
     let activeProfile = 0;
+    let activeLong = 0;
     for (const existing of this.#pending.values()) {
       if (existing.status === 'pending' && t <= existing.expiresAt) {
         activeTotal++;
-        if (existing.profile === profile) activeProfile++;
+        if (existing.profile === profile) {
+          activeProfile++;
+          if (existing.ttlMs > LONG_TTL_MS) activeLong++;
+        }
         if (
           existing.kind === kind &&
           existing.action === normAction &&
@@ -1353,6 +1364,10 @@ export class ApprovalEngine {
       const err = new Error(`profile "${profile}" has too many open pending approvals`);
       err.status = 429;
       throw err;
+    }
+
+    if (ttlMs > LONG_TTL_MS && activeLong >= MAX_PROFILE_LONG_PENDING) {
+      throw Object.assign(new Error(`profile "${profile}" already has ${MAX_PROFILE_LONG_PENDING} open requests with a long approval time; wait until the owner has answered one`), { status: 429 });
     }
 
     const rateKey = String(profile || 'unknown').slice(0, 64);
@@ -1398,6 +1413,7 @@ export class ApprovalEngine {
       // Several vault entries fit: the owner picks one by number with the code (`ask` only).
       choices: Number.isInteger(choices) && choices > 1 ? choices : 0,
       choice: null,
+      ref: named ? requestRef(id) : null,
       view: view ?? { type: 'run', args: argsShown.map((a, i) => ({ n: i + 1, text: String(a) })) },
       viewKey,
     };
@@ -1526,6 +1542,7 @@ export class ApprovalEngine {
       choices: entry.choices,
       verifyUrl,
       ttlMs: entry.expiresAt - entry.createdAt,
+      ref: entry.ref,
       view: entry.view,
     });
   }
@@ -1541,7 +1558,8 @@ export class ApprovalEngine {
       // The time to use an approval counts from the approval, not from the request.
       const t = this.#now();
       entry.approvedAt = t;
-      entry.expiresAt = Math.max(entry.expiresAt, t + entry.ttlMs);
+      // Never longer than the default: the broker starts the run by itself, so this only covers a full queue.
+      entry.expiresAt = t + Math.min(entry.ttlMs, CHALLENGE_TTL_MS);
       const cb = this.#onApproved;
       if (cb) {
         const summary = this.#publicSummary(entry);

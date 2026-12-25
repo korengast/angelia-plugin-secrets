@@ -710,3 +710,17 @@ test('the daemon gets the code apart from the text; the notice script and the ad
   const strict = await setup(t, { broker: { allowInsecureDaemonRoutes: false } });
   assert.equal((await strict.req('/daemon/notices', { drain: false })).status, 403, 'not for an agent');
 });
+
+test('Mode A: after a restart the chat of the agent hears once which requests were lost', async (t) => {
+  const h = await plugin(t);
+  const a = await h.ask({});
+  const lost = () => h.sent.filter((m) => /started again/.test(m.text));
+  await h.restart();
+  await h.run({ waitMs: undefined });
+  for (let n = 0; n < 200 && lost().length === 0; n++) await new Promise((r) => { setTimeout(r, 10); });
+  assert.deepEqual(lost().map((m) => m.key), [AGENT_CHAT]);
+  assert.match(lost()[0].text, new RegExp(`chrome-login.*request .*${a.r.approvalId.slice(0, 6)}`));
+  assert.equal(lost()[0].o.source, 'secrets', 'so the agent reads it at its next turn');
+  const first = JSON.parse(readFileSync(join(h.auditPath, '..', 'open-requests.json'), 'utf8')).requests;
+  assert.equal(first.some((r) => r.id === a.r.approvalId), false);
+});
