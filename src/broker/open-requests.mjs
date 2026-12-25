@@ -1,6 +1,6 @@
 // The requests that wait for the owner or run now, on disk, so that a broker which starts again (also after a crash)
-// can say which ones it lost. For that line only: nothing is approved, run or asked again from this file. It holds no
-// argument, no code and no secret.
+// can say which ones it lost, and how often each profile was asked in its own chat in the last day. For these two only:
+// nothing is approved, run or asked again from this file. It holds no argument, no code and no secret.
 
 import { existsSync } from 'node:fs';
 import { assertAbsoluteSafePath, assertNotInGitOrWorkspace, readFileSafe, writeFileAtomicSafe } from './security/fs-safe.mjs';
@@ -19,6 +19,8 @@ export class OpenRequestStore {
   #now;
   /** @type {Map<string, OpenRequest>} */
   #open = new Map();
+  /** @type {Record<string, number[]>} */
+  #asked = {};
 
   constructor(path = null, { workspaceDirs = [], forbidGit = true, now = () => Date.now() } = {}) {
     if (path !== null) {
@@ -33,6 +35,7 @@ export class OpenRequestStore {
   /** What an earlier broker left. Returns null, or why the file cannot be read (the next change replaces it). */
   load() {
     this.#open.clear();
+    this.#asked = {};
     if (this.#path === null || !existsSync(this.#path)) return null;
     try {
       const { bytes } = readFileSafe(this.#path, {
@@ -49,6 +52,9 @@ export class OpenRequestStore {
         if (this.#now() - r.createdAt > KEEP_MS) continue;
         this.#open.set(r.id, { id: r.id, profile: r.profile, chatKey: r.chatKey, action: r.action, createdAt: r.createdAt, started: r.started === true, here: r.here === true });
       }
+      const asked = doc.asked ?? {};
+      if (typeof asked !== 'object' || Array.isArray(asked) || Object.values(asked).some((x) => !Array.isArray(x) || !x.every(Number.isFinite))) throw new Error('damaged count');
+      this.#asked = asked;
       return null;
     } catch (err) {
       this.#open.clear();
@@ -60,8 +66,14 @@ export class OpenRequestStore {
     return [...this.#open.values()].map((r) => ({ ...r }));
   }
 
-  /** The four below throw when the file cannot be written; the change then holds in memory. */
-  add({ id, profile, chatKey, action, createdAt, here }) {
+  /** Profile -> the times it was asked in its own chat. */
+  asked() {
+    return this.#asked;
+  }
+
+  /** The four below throw when the file cannot be written; the change then holds in memory. `asked`: the new times. */
+  add({ id, profile, chatKey, action, createdAt, here }, asked = this.#asked) {
+    this.#asked = asked;
     this.#open.set(id, { id, profile, chatKey: chatKey ?? '', action, createdAt, started: false, here });
     while (this.#open.size > MAX_RECORDS) this.#open.delete(this.#open.keys().next().value);
     this.#save();
@@ -69,12 +81,14 @@ export class OpenRequestStore {
 
   start(id) {
     const r = this.#open.get(id);
-    if (!r || r.started) return;
+    if (!r) throw new Error('there is no record of this request');
+    if (r.started) return;
     r.started = true;
     this.#save();
   }
 
-  notHere(id) {
+  notHere(id, asked = this.#asked) {
+    this.#asked = asked;
     const r = this.#open.get(id);
     if (!r?.here) return;
     r.here = false;
@@ -87,6 +101,6 @@ export class OpenRequestStore {
 
   #save() {
     if (this.#path === null) return;
-    writeFileAtomicSafe(this.#path, `${JSON.stringify({ version: 1, requests: [...this.#open.values()] }, null, 1)}\n`, this.#opts);
+    writeFileAtomicSafe(this.#path, `${JSON.stringify({ version: 1, requests: [...this.#open.values()], asked: this.#asked }, null, 1)}\n`, this.#opts);
   }
 }

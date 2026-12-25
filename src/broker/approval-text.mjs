@@ -291,9 +291,10 @@ export function twoFactorLockNotice({ lockedMs, codesOffMs, passkeys }) {
  * How a request with its own approval time ended, for the chat it came from: the agent may wait no more. Fixed words
  * only: never an argument, an output of the script or an error text.
  */
-export function requestEndNotice({ action, ref, how, exitCode = null }) {
-  const en = `${clean(action)} (request ${clean(ref)})`;
-  const he = `${clean(action)} (בקשה ${clean(ref)})`;
+export function requestEndNotice({ action, ref, how, exitCode = null, profile = null }) {
+  const name = `${profile ? `${clean(profile)}: ` : ''}${clean(action)}`;
+  const en = `${name} (request ${clean(ref)})`;
+  const he = `${name} (בקשה ${clean(ref)})`;
   const again = { en: 'If it is still needed, ask again.', he: 'אם זה עדיין נחוץ, צריך לבקש שוב.' };
   const check = { en: 'Check what it did before you ask again.', he: 'צריך לבדוק מה הוא עשה לפני שמבקשים שוב.' };
   const code = Number.isInteger(exitCode) ? { en: ` (exit code ${exitCode})`, he: ` (קוד יציאה ${exitCode})` } : { en: '', he: '' };

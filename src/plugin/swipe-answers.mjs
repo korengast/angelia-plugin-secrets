@@ -73,6 +73,7 @@ export const MOVED_WHY = Object.freeze({
     refused: 'Angelia refused to send it there',
     failed: 'the message there may not have gone out',
     text: 'its text looks like it has a code or a 2FA link',
+    'day-full': 'it already had 40 requests there in 24 hours, which is the limit',
     restart: 'Angelia restarted, and the message there cannot be answered any more',
   },
   he: {
@@ -86,6 +87,7 @@ export const MOVED_WHY = Object.freeze({
     refused: 'Angelia סירבה לשלוח לשם',
     failed: 'ייתכן שההודעה לא יצאה לשם',
     text: 'נראה שיש בטקסט קוד או קישור 2FA',
+    'day-full': 'כבר היו לו שם 40 בקשות ב-24 שעות, וזו המגבלה',
     restart: 'Angelia הופעלה מחדש, ואי אפשר יותר לענות על ההודעה ששם',
   },
 });

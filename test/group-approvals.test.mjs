@@ -138,7 +138,7 @@ async function setup(t, { policy = {}, features = ['reply-handler'], route = {},
       const why = h.fail?.(key, o);
       if (why) throw new Error(why);
       const id = `m${++h.n}`;
-      h.sent.push({ key, text, id });
+      h.sent.push({ key, text, id, source: o.source });
       if (!o.trackReplies) return undefined;
       h.tracked.set(`${key}\n${id}`, true);
       return { ids: [id] };
@@ -162,9 +162,13 @@ async function setup(t, { policy = {}, features = ['reply-handler'], route = {},
     const msgs = h.sent.slice(from);
     return { r, id: r.approvalId, msgs, msg: pollMs ? msgs.find((m) => m.text.includes('🔐')) : h.sent.at(-1), done: () => h.run(action, args, { approvalId: r.approvalId, waitMs: 10_000 }, key) };
   };
-  /** A reply in a chat, as the core hands it over; null: not one of the plugin's, so a message for the agent. */
-  h.reply = async (msg, text, { sender = PHONE, key = msg.key, isOwner = true, ...inbound } = {}) => {
-    if (!h.tracked.has(`${key}\n${msg.id}`) || !isOwner) return null;
+  /**
+   * A reply in a chat, as the core hands it over; null: not one of the plugin's, so a message for the agent. The core
+   * keeps two more kinds from the plugin: a reply of a non-owner, and (`known`) one to a message from before a restart.
+   * Here both can reach it, so a test sees what the plugin itself does with them.
+   */
+  h.reply = async (msg, text, { sender = PHONE, key = msg.key, isOwner = true, known = false, ...inbound } = {}) => {
+    if (!known && !h.tracked.has(`${key}\n${msg.id}`)) return null;
     const lines = [];
     const isGroup = key.endsWith('@g.us');
     const got = await h.handler.run({
@@ -224,7 +228,8 @@ test('who counts: the owner by phone or by lid; never another owner of the route
   for (const x of [{ sender: OTHER }, { sender: '22222222222222', senderJid: '22222222222222@lid' }, { heldAt: 1 }, { origin: 'x' }, { surface: 'app' }, { platform: 'telegram' }]) {
     assert.match(await h.reply(a.msg, 'yes', x), /^Nothing was approved\. Only an owner of the vault can answer\.$/, JSON.stringify(x));
   }
-  assert.equal(await h.reply(a.msg, 'yes', { sender: OTHER, isOwner: false }), null);
+  // The core says "no owner": the plugin takes no yes then, also from the phone of an owner of the vault.
+  for (const sender of [OTHER, PHONE]) assert.match(await h.reply(a.msg, 'yes', { sender, isOwner: false }), /^Nothing was approved\. Only an owner/);
   assert.equal(h.engine.getPending(a.id).status, 'pending');
   assert.match(await h.reply(a.msg, 'yes', { sender: LID, senderJid: `${LID}@lid` }), /^Approved/);
   const b = await h.ask();
@@ -370,7 +375,8 @@ test('a restart of Angelia: an open request of the group is asked again in the p
   const a = await h.ask();
   await h.restart();
   await until(() => h.sent.length === 2, 'the private message');
-  assert.equal(await h.reply(a.msg, 'yes'), null, 'the core forgot the group message');
+  assert.equal(await h.reply(a.msg, 'yes', { known: true }), null, 'the plugin forgot the group message');
+  assert.equal(h.engine.getPending(a.id).status, 'pending');
   const p = h.sent[1];
   assert.equal(p.key, OWNER);
   assert.match(p.text, /Asked here and not in the chat of .*ops.*restarted/);
@@ -426,9 +432,11 @@ test('approval_ttl_seconds: the default, the limits, the message, and what canno
   h.skip = 10.5 * 60_000;
   assert.equal(h.engine.getPending(a.id).status, 'expired');
   const b = await h.ask('login', ['Site', 'site.example']);
-  assert.ok(h.engine.getPending(b.id).expiresAt - Date.now() - h.skip <= 300_000, 'a login stays at five minutes');
+  // To the second: the record is made just after the request.
+  const time = (id) => Math.round((h.engine.getPending(id).expiresAt - h.store.list().find((r) => r.id === id).createdAt) / 1000);
+  assert.equal(time(b.id), 300, 'a login stays at five minutes');
   const c = await h.ask('strong', ['now']);
-  assert.ok(h.engine.getPending(c.id).expiresAt - Date.now() - h.skip <= 300_000, 'another action too');
+  assert.equal(time(c.id), 300, 'another action too');
 });
 
 test('approval_chat in the policy: one clear line for each mistake, and no edit from the chat', () => {
@@ -799,26 +807,157 @@ test('L3: after a restart the chat of the agent hears only of what was asked the
   assert.match(at(OWNER), /ops.*pay.*ops.*deploy|ops.*deploy.*ops.*pay/);
 });
 
-test('L4: the group has its own limit, also for short requests and over a day; private requests and other profiles go on', async (t) => {
+test('L4: the group has its own limit of open requests, also for short ones', async (t) => {
   const h = await setup(t, { policy: { ttl: 600 } });
   for (const x of ['1', '2', '3', '4', '5']) assert.equal((await h.ask('deploy', [x])).r.status, 'approval_required');
   h.skip = 0;
   // The limit for each 10 minutes comes first here, so ask the engine about the open ones.
   assert.match(h.engine.sharedLimit('ops'), /already has 5 open requests in its approval chat/);
   assert.equal(h.engine.sharedLimit('home'), null);
+});
 
+/** Requests in the group, each answered with no, 150 s apart: within the limit for each 10 minutes. */
+const askMany = async (h, n) => {
+  for (let k = 0; k < n; k++) {
+    h.skip += 150_000;
+    const a = await h.ask('deploy', [`n${h.skip}`]);
+    assert.deepEqual(a.msgs.map((m) => m.key), [GROUP], `${k}: ${JSON.stringify(a.r)}`);
+    assert.match(await h.reply(a.msg, 'no'), /^Refused/);
+  }
+};
+
+test('after 40 in a day the profile is asked in the private chat with the reason, and the group again a day later', async (t) => {
+  const h = await setup(t, { pollMs: 20 });
+  await askMany(h, 40);
+  h.skip += 150_000;
+  const a = await h.ask('deploy', ['more']);
+  assert.equal(a.r.status, 'approval_required', JSON.stringify(a.r));
+  assert.deepEqual(a.msgs.map((m) => m.key), [OWNER]);
+  assert.match(a.msg.text, /Asked here and not in the chat of .*ops.*: it already had 40 requests there in 24 hours/);
+  assert.match(a.msg.text, CODE_RE);
+  assert.match(await h.reply(a.msg, 'yes'), /^Approved/);
+  assert.equal((await a.done()).ok, true);
+  h.skip += 11 * 60_000;
+  // A login of an entry that is there is asked in private now, so a missing one gets the usual answer.
+  assert.deepEqual((await h.ask('login', ['Site', 'site.example'])).msgs.map((m) => m.key), [OWNER]);
+  assert.equal((await h.run('login', ['Nobody', 'site.example'])).http, 404);
+  // The private chat has its own limits, as before: 5 in 10 minutes.
+  for (const x of ['1', '2']) await h.ask('deploy', [x]);
+  let last;
+  for (const x of ['3', '4', '5']) last = await h.ask('deploy', [x]);
+  assert.equal(last.r.http, 429);
+  assert.match(last.r.error, /rate limit/);
+  h.skip += 24 * 3_600_000;
+  assert.deepEqual((await h.ask('deploy', ['next day'])).msgs.map((m) => m.key), [GROUP]);
+  h.clean();
+});
+
+test('the count of a day stays over a restart of the broker, and a clock that is set back makes it no longer than a day', async (t) => {
+  const old = await setup(t, { pollMs: 20 });
+  await askMany(old, 40);
+  const file = readFileSync(join(old.dir, 'open-requests.json'), 'utf8');
+  const { asked } = JSON.parse(file);
+  assert.deepEqual(Object.keys(asked), ['ops']);
+  assert.ok(asked.ops.length === 40 && asked.ops.every(Number.isInteger), 'times only');
+  const keys = (a) => { assert.equal(a.r.status, 'approval_required', JSON.stringify(a.r)); return a.msgs.map((m) => m.key); };
+
+  const h = await setup(t, { before: file, pollMs: 20 });
+  h.skip = old.skip + 150_000;
+  assert.deepEqual(keys(await h.ask('deploy', ['after'])), [OWNER]);
+
+  // The clock goes back by 30 days: still full, and free again a day later, not a month.
+  const later = asked.ops.map((at) => at + 30 * 24 * 3_600_000);
+  const back = await setup(t, { before: JSON.stringify({ version: 1, requests: [], asked: { ops: later } }), pollMs: 20 });
+  assert.deepEqual(keys(await back.ask('deploy', ['a'])), [OWNER]);
+  back.skip += 23 * 3_600_000;
+  assert.deepEqual(keys(await back.ask('deploy', ['b'])), [OWNER]);
+  back.skip += 1.1 * 3_600_000;
+  assert.deepEqual(keys(await back.ask('deploy', ['c'])), [GROUP]);
+
+  for (const bad of [{ ops: 'x' }, { ops: ['1'] }, []]) {
+    writeFileSync(join(h.dir, 'open-requests.json'), JSON.stringify({ version: 1, requests: [], asked: bad }), { mode: 0o600 });
+    assert.match(new OpenRequestStore(join(h.dir, 'open-requests.json'), { forbidGit: false }).load() ?? '', /damaged/, JSON.stringify(bad));
+  }
+});
+
+test('the end of a request that was asked in private is told in private, and the agent still gets its result', async (t) => {
+  const h = await setup(t, { policy: { ttl: 3600, pay: '    approval_ttl_seconds: 3600\n' }, pollMs: 20 });
+  const pay = await h.ask('pay', ['now']);
+  assert.equal(pay.r.resultInChat, undefined);
+  assert.equal(typeof pay.r.expiresAt, 'number');
+  await h.command_(`approve ${h.code(pay.id)}`);
+  await until(() => ends(h).length === 1, 'the line');
+  assert.equal(ends(h)[0].key, OWNER);
+  assert.match(ends(h)[0].text, /ops\S*: .*pay.* was approved and has run/);
+  assert.match((await pay.done()).stdout, /RAW-OUTPUT now/);
+  // The plugin moved this one, after the broker chose the group.
+  const moved = await h.ask('deploy', ['ABCD-EFGH-IJKL-MNOP']);
+  assert.equal(moved.r.status, 'approval_required', JSON.stringify(moved.r));
+  await h.command_(`deny ${h.code(moved.id)}`);
+  await until(() => ends(h).length === 2, 'the second line');
+  assert.equal(ends(h)[1].key, OWNER);
+  // Asked in the group: told there.
+  const own = await h.ask('deploy', ['x']);
+  assert.equal(own.r.resultInChat, true);
+  await h.reply(own.msg, 'no');
+  await until(() => ends(h).length === 3, 'the third line');
+  assert.equal(ends(h)[2].key, GROUP);
+  assert.doesNotMatch(ends(h)[2].text, /ops/);
+});
+
+test('an agent in the owner\'s own chat is asked there, so it hears the end there', async (t) => {
+  const h = await setup(t, { policy: { chat: null, ttl: 3600 }, pollMs: 20, approvalChat: OWNER, routes: [
+    { platform: 'whatsapp', chat: PHONE, profile: 'ops', owners: [PHONE] },
+  ] });
+  h.broker.policy.profiles.ops.chats.push(OWNER);
+  const a = await h.ask('deploy', ['x'], OWNER);
+  assert.equal(a.r.resultInChat, true, JSON.stringify(a.r));
+  await h.command_(`deny ${h.code(a.id)}`);
+  await until(() => ends(h).length === 1, 'the line');
+  assert.equal(ends(h)[0].source, 'secrets', 'a note that the agent reads');
+});
+
+test('a chat key that is too long is refused, so the state file always loads again', async (t) => {
+  const h = await setup(t);
+  h.broker.policy.profiles.home.chats = [];
+  const ask = (chatKey, n) => h.broker.handleAgentRequest('POST', '/run', { profile: 'home', chatKey, action: 'deploy', args: [n] });
+  assert.equal((await ask('\u0001'.repeat(256), 'a')).status, 202);
+  for (const n of [257, 300_000]) {
+    const r = await ask('k'.repeat(n), String(n));
+    assert.equal(r.status, 400);
+    assert.match(r.json.error, /chat key is longer than 256/);
+  }
+  assert.equal(h.store.list().length, 1);
+  // As full as it gets.
+  const [one] = h.store.list();
+  for (let n = 0; n < 300; n++) h.store.add({ ...one, id: n.toString(16).padStart(32, '0'), profile: 'p'.repeat(64), action: 'a'.repeat(64) });
+  assert.equal(new OpenRequestStore(join(h.dir, 'open-requests.json'), { forbidGit: false }).load(), null);
+});
+
+test('a run whose record is missing does not start', async (t) => {
+  assert.throws(() => new OpenRequestStore(null).start('a'.repeat(32)), /no record/);
+  const h = await setup(t, LONG);
+  const a = await h.ask();
+  h.store.remove([a.id]);
+  await h.reply(a.msg, 'yes');
+  await until(() => ends(h).length === 1, 'the line');
+  assert.match(ends(h)[0].text, /could not start\. It did not run/);
+  assert.equal(starts(h), 0);
+});
+
+test('L4: what moved to the private chat does not count for the group', () => {
   let now = 1_000_000;
   const e = new ApprovalEngine({ now: () => now });
   const ask = (n, o = {}) => e.createPending({ action: 'x', profile: 'p', chatKey: 'c', args: [String(n)], shared: true, ...o });
-  for (let n = 0; n < 40; n++) { e.end(ask(n).id); now += 150_000; }
-  assert.throws(() => ask(40), (err) => err.status === 429 && /has asked 40 times in its approval chat in the last 24 hours, which is the limit; try again in \d+ hours/.test(err.message));
-  ask(40, { shared: false });
-  ask(40, { profile: 'q' });
-  now += 23 * 3_600_000;
-  ask(41);
-  const back = ask(42);
-  e.notShared(back.id);
-  assert.equal(e.getPending(back.id).status, 'pending');
+  for (let n = 0; n < 39; n++) { e.end(ask(n).id); now += 150_000; }
+  const moved = ask(39);
+  assert.equal(e.sharedDayFull('p'), true);
+  assert.equal(e.sharedDayFull('q'), false);
+  e.notShared(moved.id);
+  assert.equal(e.sharedDayFull('p'), false);
+  assert.equal(e.getPending(moved.id).status, 'pending');
+  ask(40);
+  assert.equal(e.sharedDayFull('p'), true);
 });
 
 test('L4: at the limit the agent hears it, a login of a missing entry gives the same answer, and money is still asked in private', async (t) => {
@@ -860,7 +999,7 @@ test('L6: a page whose path or part after # can hold a token is asked in the pri
   for (const x of ['/reset/8f3a9c1b2d', '/verify/482913', '/magic/abcdefghijklmnopqrstuvwx', '/r/aBcDeFgH', '/invite;k=a1b2c3d4', '/x/%61%31%62%32%63%33%64%34', '/login#token=Zx81kQ', '/reset/3f2504e0-4f89-11d3-9a0c-0305e82c3301']) assert.equal(at(x), true, x);
 });
 
-test('a run after a late yes gets exactly what it gets when the agent waits', async (t) => {
+test('a run after a late yes gets exactly what it gets when the agent waits (one user here, so this does not prove the rights of a separate runner user)', async (t) => {
   const h = await setup(t, LONG);
   const probe = `#!${process.execPath}
 let s = ''; process.stdin.on('data', (d) => { s += d; }); process.stdin.on('end', () => process.stdout.write(JSON.stringify({ s, cwd: process.cwd(), env: process.env, argv: process.argv.slice(2), ids: [process.getuid(), process.geteuid(), process.getgid(), process.getgroups()], umask: process.umask() })));

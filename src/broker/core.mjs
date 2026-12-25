@@ -89,6 +89,8 @@ const MAX_RUNS_PER_PROFILE = 8;
 const RUN_RETENTION_MS = 10 * 60_000;
 // The result of an action with approval_ttl_seconds: the agent hears of it later, in its chat, and may ask then.
 const LATE_RESULT_MS = 60 * 60_000;
+/** More than any chat key of a platform has. */
+const MAX_CHAT_KEY = 256;
 const MAX_LATE_RESULTS_PER_PROFILE = 8;
 /** An approved request that could not start yet is tried again after this time. */
 const START_RETRY_MS = 5_000;
@@ -423,6 +425,7 @@ export class BrokerCore {
     this.#auth2faServer = auth2faServer;
     this.#loginPages = loginPages ?? new LoginPageStore(null, { now });
     this.#openRequests = openRequests ?? new OpenRequestStore(null, { now });
+    this.#approvalEngine.restoreSharedAsks(this.#openRequests.asked());
     this.#readTabUrl = readTabUrl
       ?? (platform === 'darwin' ? (tab) => readChromeTabUrl(tab, undefined, { timeoutMs: TAB_READ_TIMEOUT_MS }) : null);
     this.#stagingRoot = stagingRoot;
@@ -1331,6 +1334,10 @@ export class BrokerCore {
   }
 
   async #authenticateChatCaller(profile, body) {
+    // It is kept in the state file, which must stay small enough to load again.
+    if (typeof body?.chatKey === 'string' && body.chatKey.length > MAX_CHAT_KEY) {
+      return { ok: false, status: 400, reason: `the chat key is longer than ${MAX_CHAT_KEY} characters` };
+    }
     const requireAuth = this.#effectiveRequireChatAuth();
     const profPolicy = getProfilePolicy(this.#policy, profile);
     if (!requireAuth) {
@@ -4036,8 +4043,11 @@ export class BrokerCore {
         const view = this.#approvalView({ actionName, actionSpec, cleanArgs, candidates, gateInfo, pageHost: hostValue, page, pageNew });
         // Members of the profile's chat may read the site and the name of the entry, but no user name and no group of the vault.
         const pg = view.page;
-        const ownChat = view.entries?.some((e) => e.user || e.group) || (page && mayHoldToken(page)) || pg?.unread || pg?.moreHosts || pg?.hosts.some((x) => isMoneyHost(x, this.#policy.money_hosts ?? null)) ? null
+        const wantedChat = view.entries?.some((e) => e.user || e.group) || (page && mayHoldToken(page)) || pg?.unread || pg?.moreHosts || pg?.hosts.some((x) => isMoneyHost(x, this.#policy.money_hosts ?? null)) ? null
           : this.#ownApprovalChat({ profile, actionName, actionSpec, cleanArgs, candidates, gateInfo, host: hostValue });
+        const dayFull = wantedChat !== null && this.#approvalEngine.sharedDayFull(profile);
+        const ownChat = dayFull ? null : wantedChat;
+        const here = ownChat !== null && ownChat === chatKey;
         let pending;
         try {
           pending = this.#approvalEngine.createPending({
@@ -4079,6 +4089,7 @@ export class BrokerCore {
             pageNewFor,
             tabUnread: false,
             ownChat,
+            here, // asked in the chat of the agent, so that chat may read how it ended
             startedAt: null,
             levelText: level?.text ?? null,
             createdAt: this.#now(),
@@ -4096,7 +4107,7 @@ export class BrokerCore {
             approved: false,
             timer: null,
           });
-          this.#saveOpen(() => this.#openRequests.add({ id: pending.id, profile, chatKey, action: actionName, createdAt: this.#now(), here: ownChat !== null && ownChat === chatKey }));
+          this.#saveOpen(() => this.#openRequests.add({ id: pending.id, profile, chatKey, action: actionName, createdAt: this.#now(), here }, this.#approvalEngine.sharedAskTimes()));
           this.#watchIntent(this.#actionIntents.get(pending.id));
         }
         if (ownerTurnVerified && !pending.satisfied.includes('owner-turn')) {
@@ -4106,6 +4117,7 @@ export class BrokerCore {
           const notice = this.#approvalEngine.noticeFor(pending.id, {
             base2faUrl: this.#auth2faServer?.baseUrl ?? this.#policy.transport?.tailnet_origin,
             chat: ownChat ? { key: ownChat, profile } : null,
+            moved: dayFull ? { profile, why: 'day-full' } : null,
           });
           this.emitNotice({ type: 'approval-required', ...notice, approvalId: pending.id });
         }
@@ -4135,7 +4147,7 @@ export class BrokerCore {
             hasNoticeChannel: this.#hasNoticeChannel(),
             runsOnApproval: true,
             ...(this.#actionIntents.get(pending.id)?.ownChat ? { asksInChat: true } : {}),
-            ...(actionSpec.approval_ttl_seconds ? { expiresAt: updated.expiresAt, resultInChat: true } : {}),
+            ...(actionSpec.approval_ttl_seconds ? { expiresAt: updated.expiresAt, ...(this.#actionIntents.get(pending.id)?.here ? { resultInChat: true } : {}) } : {}),
           },
         };
       }
@@ -4497,8 +4509,9 @@ export class BrokerCore {
     const intent = typeof id === 'string' ? this.#actionIntents.get(id) : null;
     if (!intent?.ownChat) return;
     intent.ownChat = null;
+    intent.here = false;
     this.#approvalEngine.notShared(id);
-    this.#saveOpen(() => this.#openRequests.notHere(id));
+    this.#saveOpen(() => this.#openRequests.notHere(id, this.#approvalEngine.sharedAskTimes()));
   }
 
   #askAgainInPrivate() {
@@ -5143,15 +5156,17 @@ export class BrokerCore {
     for (const x of kept.slice(0, -MAX_LATE_RESULTS_PER_PROFILE)) this.#actionIntents.delete(x.id);
     this.emitNotice({
       type: 'request-ended',
-      ...requestEndNotice({ action: intent.actionName, ref: requestRef(intent.id), how: this.#howEnded(intent), exitCode: outcome.json?.exitCode ?? null }),
-      post: { key: intent.chatKey, profile: intent.profile },
+      ...requestEndNotice({ action: intent.actionName, ref: requestRef(intent.id), how: this.#howEnded(intent), exitCode: outcome.json?.exitCode ?? null, profile: intent.here ? null : intent.profile }),
+      // `here` false: the chat of the agent may read it only when it is the owner's private chat, which the plugin knows.
+      post: { key: intent.chatKey, profile: intent.profile, here: intent.here },
       endOf: [intent.id],
     });
   }
 
   /** The one answer for every vault entry that cannot be asked about. At the limit of the profile's own chat it says so, for a miss too. */
   #entryUnusable(profile) {
-    const limit = getProfilePolicy(this.#policy, profile)?.approval_chat ? this.#approvalEngine.sharedLimit(profile) : null;
+    // After the limit of a day an entry that is there is asked in private, so a miss gets the usual answer.
+    const limit = getProfilePolicy(this.#policy, profile)?.approval_chat && !this.#approvalEngine.sharedDayFull(profile) ? this.#approvalEngine.sharedLimit(profile) : null;
     return limit ? { status: 429, json: { ok: false, error: limit } } : { status: 404, json: { ok: false, error: ENTRY_UNUSABLE_ERROR } };
   }
 
@@ -5194,7 +5209,7 @@ export class BrokerCore {
       chats.set(k, [...(chats.get(k) ?? []), { ...r, ref: requestRef(r.id) }]);
     }
     for (const [k, all] of chats) {
-      const post = k ? { key: all[0].chatKey, profile: all[0].profile } : null;
+      const post = k ? { key: all[0].chatKey, profile: all[0].profile, here: true } : null;
       const list = post ? all.map(({ profile: _said, ...r }) => r) : all;
       this.emitNotice({
         type: 'requests-lost',

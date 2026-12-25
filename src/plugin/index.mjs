@@ -440,8 +440,8 @@ function registerImpl(api, testOverrides) {
    * A line about a request, for the chat that it came from. With a source, so the agent there reads it at its next turn.
    * @returns {Promise<boolean>} false: that chat cannot take it, and the owner's private chat gets it
    */
-  async function postInAgentChat({ post: { key, profile }, text, texts }) {
-    if (!key || profileForChatKey(api.cfg, key) !== profile) return false;
+  async function postInAgentChat({ post: { key, profile, here }, text, texts }) {
+    if (!key || !(here || key === approvalChatOf(api.cfg)) || profileForChatKey(api.cfg, key) !== profile) return false;
     try {
       await runtimeRef.send(key, texts?.[langForChatKey(api.cfg, key)] ?? text, { source: 'secrets' });
       return true;
@@ -751,7 +751,7 @@ function registerImpl(api, testOverrides) {
           // Given up: it is over, and must not come back after a restart as news.
           if (n >= 20) return Boolean(notice.endOf);
           if (!notice.endOf || pollStopped) return false;
-          await new Promise((resolve) => { setTimeout(resolve, 15_000).unref?.(); });
+          await new Promise((resolve) => { setTimeout(resolve, testOverrides?.lineRetryMs ?? 15_000).unref?.(); });
         }
       },
     });
@@ -1895,6 +1895,12 @@ function registerImpl(api, testOverrides) {
         }
         const unsent = res.status === 202 ? unsentAnswer(res) : null;
         if (unsent) return ctx.json(unsent.json, unsent.status);
+        if (res.status === 202 && res.json?.expiresAt) {
+          // The broker does not know yet that the message moved, and never which chat is the private one.
+          const { resultInChat, ...json } = res.json;
+          const told = (resultInChat && !movedRequests.has(json.approvalId)) || ctx.who.key === approvalChatOf(api.cfg);
+          return ctx.json(told ? { ...json, resultInChat: true } : json, 202);
+        }
         return ctx.json(res.json, res.status);
       } catch (err) {
         api.log?.(`run route error: ${err?.message || String(err)}`);

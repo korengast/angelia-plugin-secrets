@@ -1257,7 +1257,7 @@ export class ApprovalEngine {
   #pending = new Map();
   #globalFailedAskTimestamps = [];
   #createTimestamps = new Map();
-  /** Profile -> [request id, time] of what was asked in its own chat in the last day. */
+  /** @type {Map<string, { at: number }[]>} profile -> when it was asked in its own chat, in the last day */
   #sharedAsks = new Map();
   #onApproved = null;
 
@@ -1277,13 +1277,32 @@ export class ApprovalEngine {
     return recent.length >= CREATE_RATE_LIMIT;
   }
 
-  /** Why this profile may not ask in its own chat now, or null. */
-  sharedLimit(profile) {
+  /** Was this profile asked so often in its own chat in the last day that the private chat is next? */
+  sharedDayFull(profile) {
     const t = this.#now();
-    const day = (this.#sharedAsks.get(profile) ?? []).filter(([, at]) => t - at < DAY_MS);
+    const asks = this.#sharedAsks.get(profile) ?? [];
+    // The clock was set back: count such a time from now, so it still counts, and for no more than a day.
+    for (const a of asks) a.at = Math.min(a.at, t);
+    const day = asks.filter((a) => t - a.at < DAY_MS);
     if (day.length > 0) this.#sharedAsks.set(profile, day);
     else this.#sharedAsks.delete(profile);
-    if (day.length >= MAX_SHARED_PER_DAY) return `profile "${profile}" has asked ${MAX_SHARED_PER_DAY} times in its approval chat in the last 24 hours, which is the limit; try again in ${aboutTime(day[0][1] + DAY_MS - t, 'en')}`;
+    return day.length >= MAX_SHARED_PER_DAY;
+  }
+
+  /** The times that sharedDayFull counts, for the state file: { profile: [time] }. */
+  sharedAskTimes() {
+    const t = this.#now();
+    return Object.fromEntries([...this.#sharedAsks].map(([profile, asks]) => [profile, asks.map((a) => a.at).filter((at) => t - at < DAY_MS)]).filter(([, times]) => times.length > 0));
+  }
+
+  /** What an earlier broker counted. */
+  restoreSharedAsks(times) {
+    for (const [profile, list] of Object.entries(times)) this.#sharedAsks.set(profile, list.map((at) => ({ at })));
+  }
+
+  /** Why this profile may not have one more open request in its own chat, or null. */
+  sharedLimit(profile) {
+    const t = this.#now();
     const open = [...this.#pending.values()].filter((e) => e.shared && e.profile === profile && e.status === 'pending' && t <= e.expiresAt).length;
     return open >= MAX_SHARED_PENDING ? `profile "${profile}" already has ${MAX_SHARED_PENDING} open requests in its approval chat, which is the limit; wait until an owner has answered one` : null;
   }
@@ -1293,7 +1312,7 @@ export class ApprovalEngine {
     const entry = this.#pending.get(id);
     if (!entry?.shared) return;
     entry.shared = false;
-    this.#sharedAsks.set(entry.profile, (this.#sharedAsks.get(entry.profile) ?? []).filter(([x]) => x !== id));
+    this.#sharedAsks.set(entry.profile, (this.#sharedAsks.get(entry.profile) ?? []).filter((a) => a !== entry.sharedAsk));
   }
 
   /** The request is over for good, whatever its answer was: this approval can never start a run. */
@@ -1457,7 +1476,10 @@ export class ApprovalEngine {
       throw Object.assign(new Error('choosing among several entries needs the ask gate'), { status: 409 });
     }
     this.#pending.set(id, entry);
-    if (shared) this.#sharedAsks.set(profile, [...(this.#sharedAsks.get(profile) ?? []), [id, t]]);
+    if (shared) {
+      entry.sharedAsk = { at: t };
+      this.#sharedAsks.set(profile, [...(this.#sharedAsks.get(profile) ?? []), entry.sharedAsk]);
+    }
     return { ...this.#publicSummary(entry), reused: false };
   }
 
