@@ -63,6 +63,7 @@ actions:
   #   allow_args: ["^--dry-run$"]
   #   approval: auto
   #   timeout_seconds: 60
+  #   approval_ttl_seconds: 600   # time to answer an ask, 60..900 (default 300; not for logins)
 
 # How often the owner is asked for a login. A new login page always asks, at every level.
 # Less often, for example: "default: window:8h". Bank, card and broker sites, and
@@ -92,3 +93,5 @@ profiles: {}
   #   accept_edits_sandboxed: true
   #   chats:
   #     - whatsapp:15550100001
+  #   # Ask in this chat of the profile (also a group; swipe only, no code) and not in the owner's private chat:
+  #   # approval_chat: whatsapp:15550100001

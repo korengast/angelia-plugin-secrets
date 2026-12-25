@@ -31,7 +31,7 @@ The setup checks the computer and tests that your phone gets a page. It asks whi
 
 **After an update from an older version**, check these:
 
-- **No approval messages?** They now go only to a direct chat of an owner. A group is refused, and so is a chat that is not in `owners`. WhatsApp has two ids for one person (a phone number, and one that ends in `@lid`), so your own chat can look like a stranger's. `/secret status` says it, with the `approval_chat` line to write.
+- **No approval messages?** They now go only to a direct chat of an owner. A group is refused (one profile can have its own approval chat, see the README), and so is a chat that is not in `owners`. WhatsApp has two ids for one person (a phone number, and one that ends in `@lid`), so your own chat can look like a stranger's. `/secret status` says it, with the `approval_chat` line to write.
 - **A vault entry with another port than 443** in its address (`https://nas.example:8443`) fits no login page any more. If the login page is on the standard port, take the port out of the entry.
 - **A key with no value in the policy** (`read_only:`, `require_2fa_for_new_set:`, or `default:` and `money:` under `approval_levels`) now stops the start with an error that names it. Give it a value, or delete the line.
 

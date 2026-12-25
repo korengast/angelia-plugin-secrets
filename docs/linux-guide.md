@@ -160,6 +160,10 @@ Other commands: `angelia-secrets match <address>` (which entries fit), `angelia-
 
 **A bank or broker that does not ask every time.** Add its domain to the policy: `money_hosts: [broker.example]`, then `angelia-secrets-admin reload-policy`.
 
+**Approvals of one profile in its own group.** Add `approval_chat: "<the group>"` to the profile in the policy; the group must be in its `chats` too. In Angelia's table, the route of the group needs your id in `owners`. Then run `angelia-secrets-admin reload-policy`, and send `/secret status` in your own chat: it says if the group cannot be used, and why. In the group only your swipe counts, and there is never a code. Banks, 2FA and everything uncertain still come to your own chat. All members can read the site and the name of the entry. The README has the rest.
+
+**Five minutes are too short for one script.** Add `approval_ttl_seconds: 600` to that action in the policy (60 to 900), then `angelia-secrets-admin reload-policy`. Website logins stay at 5 minutes.
+
 **The message has no swipe line.** `/secret status` says why: swipes need an Angelia newer than 0.4.48, and a private approval chat where the plugin is on. Use the code until then. For messages in Hebrew, set `language: he` on the profile of your approval chat in Angelia's table.
 
 **Logs** (no passwords): `journalctl -u angelia -u angelia-secrets -u angelia-login-browser`, and `angelia-secrets-admin audit`.
