@@ -155,7 +155,11 @@ async function setup(t, { policy = {}, features = ['reply-handler'], route = {},
   h.ask = async (action = 'deploy', args = ['now'], key = GROUP) => {
     const from = h.sent.length;
     const r = await h.run(action, args, {}, key);
-    return { r, id: r.approvalId, msgs: h.sent.slice(from), msg: h.sent.at(-1), done: () => h.run(action, args, { approvalId: r.approvalId, waitMs: 10_000 }, key) };
+    // With a fast poll the message can be in the hands of the poll, and other lines come between.
+    const waits = async () => (await h.broker.handleAgentRequest('POST', '/daemon/notices', { drain: false })).json.notices.some((n) => n.approvalId === r.approvalId);
+    while (pollMs && r.approvalId && await waits()) await pause(5);
+    const msgs = h.sent.slice(from);
+    return { r, id: r.approvalId, msgs, msg: pollMs ? msgs.find((m) => m.text.includes('🔐')) : h.sent.at(-1), done: () => h.run(action, args, { approvalId: r.approvalId, waitMs: 10_000 }, key) };
   };
   /** A reply in a chat, as the core hands it over; null: not one of the plugin's, so a message for the agent. */
   h.reply = async (msg, text, { sender = PHONE, key = msg.key, isOwner = true, ...inbound } = {}) => {
