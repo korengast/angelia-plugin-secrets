@@ -146,8 +146,8 @@ async function start(t, { lid = false, home = {}, wrapper = null, ownChat = fals
   });
   h.groupAgent = agentIn(h.o, AGENT);
   /** A message in the agent's group. A reply to the bot counts as a mention, as in the WhatsApp adapter. */
-  h.sayInGroup = (text, sender, to = null) => h.o.handle({
-    platform: 'whatsapp', chat: AGENT.slice(9), sender, id: `I${++h.n}`, text, isGroup: true, mentioned: true, media: [], at: Date.now(),
+  h.sayInGroup = (text, sender, to = null, senderJid = `${sender}@s.whatsapp.net`) => h.o.handle({
+    platform: 'whatsapp', chat: AGENT.slice(9), sender, senderJid, id: `I${++h.n}`, text, isGroup: true, mentioned: true, media: [], at: Date.now(),
     ...(to ? { reply: { id: to, ours: true }, quoted: h.sent.find((s) => s.id === to)?.text } : {}),
   });
   /** The agent's command, by the route that the plugin gives the daemon. */
@@ -276,6 +276,9 @@ test('real core: the profile asks in its own group; only the swipe of an owner o
   await h.sayInGroup('yes', '15550100003', a.msg.id); // a member: a message like any other
   await until(() => h.groupAgent.turns.length === 1, 'the turn of the member');
   assert.equal((await h.run({ approvalId: a.id, waitMs: 50 })).status, 'approval_pending');
+  const refusals = () => h.sent.filter((s) => /Only an owner of the vault can answer/.test(s.text)).length;
+  await h.sayInGroup('yes', PHONE, a.msg.id, `${PHONE}@lid`); // another person, whose lid has the same digits
+  await until(() => refusals() === 2, 'the refusal of the lid');
   await h.sayInGroup('yes', PHONE, a.msg.id);
   await until(() => h.sent.some((s) => s.text.startsWith('Approved')), 'the receipt');
   assert.equal(`whatsapp:${h.sent.find((s) => s.text.startsWith('Approved')).to}`, AGENT);
